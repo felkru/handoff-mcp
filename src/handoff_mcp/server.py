@@ -36,20 +36,22 @@ spawn several native subagents in one message. Sending the *same* artefact to
 both backends is a first-class use: two independent models disagreeing is the
 main thing this server buys you that a Claude subagent cannot.
 
-WHEN QUOTA RUNS OUT — YOU MUST FALL BACK TO A NATIVE SUBAGENT
--------------------------------------------------------------
-Backends bill to separate pools, so an exhausted quota on one says nothing about
-the other: every call rotates to the sibling backend automatically before giving
-up (skipping it when it cannot handle the attachments, e.g. PDFs on codex).
+WHEN QUOTA OR SIGN-IN FAILS
+---------------------------
+Cross-provider fallback is OFF by default so your prompt and files are only sent
+to the provider you asked for. To allow automatic switching on quota or sign-in
+errors, pass `rotate=True` (or set `HANDOFF_ROTATE=1`), and optionally set
+`allowed_backends` (or `HANDOFF_ALLOWED_PROVIDERS`) to limit which providers may
+receive the material.
 
-If BOTH are exhausted you get a result whose text begins with
+If the chosen provider (or every allowed provider when rotation is enabled) is
+unavailable, you get a result whose text begins with:
 
     [handoff exhausted → use native Agent]
 
-That string is a binding instruction, not an error to report: immediately re-run
-the task with the native `Agent` tool and carry on. Do NOT retry handoff, do not
-wait for quota, and do not abandon the task. This server cannot call `Agent`
-itself, so this handover only happens if you act on the marker.
+Do not silently retry an unapproved provider. Either inform the user how to
+check `handoff_backends`, retry on an approved provider, or run the task with
+the native `Agent` tool when appropriate.
 
 COLLECTING AN ASYNC JOB — read this before using `handoff_start`
 ----------------------------------------------------------------
@@ -100,6 +102,8 @@ def handoff(
     cwd: str | None = None,
     approve: bool = False,
     timeout: int = 600,
+    rotate: bool | None = None,
+    allowed_backends: list[str] | None = None,
 ) -> str:
     """Hand a task off to a peer coding-agent CLI and return its answer (blocking).
 
@@ -107,42 +111,47 @@ def handoff(
     prefer `handoff_start` + `handoff_wait`; for 2+ independent tasks use
     `handoff_map`, which runs them in parallel instead of serialising them here.
 
-    Falls back to the sibling backend automatically if this one is out of quota.
-    If the returned text starts with "[handoff exhausted → use native Agent]",
-    both pools are empty: re-run this task with the native `Agent` tool now.
+    Cross-provider fallback is OFF by default so material is only sent to the
+    requested backend. Pass `rotate=True` (or set `HANDOFF_ROTATE=1`) to opt in,
+    and optionally pass `allowed_backends` (or `HANDOFF_ALLOWED_PROVIDERS`) to
+    restrict which providers may receive the material. Every result begins with
+    a header naming the provider actually used.
 
     Choosing a backend (see `handoff_guidance` for detail):
-      - `codex` (OpenAI): code review, bug hunting, refactors, terminal-agentic
-        work, second opinion on code/text. Text & images (not PDFs).
-      - `antigravity` (Google Gemini 3): visual feedback (screenshots, diagrams,
-        PDFs), very-long-context reads (whole repos / huge docs), cheap bulk.
-
-    Hand off aggressively when the Claude/Fable usage limit is close — each
-    backend bills to a separate subscription pool.
+      - `codex` (OpenAI): text and code reviews, bug hunting, refactors,
+        terminal-agentic work. Accepts text and images (not PDFs).
+      - `antigravity` (Google): screenshots, diagrams, PDFs, and very large
+        document or repository reads.
 
     Args:
         prompt: What to do. The peer agent has NONE of this conversation's
-            context — be explicit and self-contained.
+            context: be explicit and self-contained.
         backend: "codex" or "antigravity".
         files: Absolute/~ paths to attach. codex: text + images. antigravity:
             text, images, and PDFs.
-        model: Optional model id override; empty = the CLI's own default
-            (e.g. "gpt-5.3-codex", "gemini-3.1-pro-preview").
+        model: Optional model id override; empty = the CLI's own default.
         cwd: A project directory the agent may read for extra context. The
             process itself runs in a throwaway temp dir; originals are never
             modified unless you set `approve=True`.
         approve: Allow the agent to actually make edits (codex: workspace-write
-            sandbox; antigravity: --dangerously-skip-permissions). Default False
-            = read-only, right for reviews/opinions.
+            sandbox; antigravity: accept-edits). Default False = read-only,
+            right for reviews/opinions.
         timeout: Seconds before abort.
+        rotate: Opt in to automatic fallback to another allowed provider on
+            quota or sign-in failure. Default None uses HANDOFF_ROTATE (off by
+            default).
+        allowed_backends: Optional allowlist of providers permitted to receive
+            this request (defaults to HANDOFF_ALLOWED_PROVIDERS if set).
 
     Returns:
-        The peer agent's response, or a clear "[handoff error] …" string.
+        The peer agent's response (prefixed with the provider actually used),
+        or a clear "[handoff error] ..." string.
     """
     try:
         return core.run_backend(
             backend, prompt, files=files, model=model, cwd=cwd,
-            approve=approve, timeout=timeout,
+            approve=approve, timeout=timeout, rotate=rotate,
+            allowed_backends=allowed_backends,
         )
     except HandoffError as e:
         return f"[handoff error] {e}"
@@ -156,36 +165,40 @@ def handoff_start(
     model: str = "",
     cwd: str | None = None,
     approve: bool = False,
+    rotate: bool | None = None,
+    allowed_backends: list[str] | None = None,
 ) -> str:
     """Start a handoff as a background job and return a job id immediately.
 
     Use this for long or agentic handoffs (deep reviews, multi-file refactors,
     reading a huge document). Then poll `handoff_status(job_id)` to watch
     progress stream in and collect the result when it's `done`. This is the
-    async path — it lets you keep working / check in periodically instead of
+    async path: it lets you keep working / check in periodically instead of
     blocking on one long call.
 
-    Args mirror `handoff`. Returns a short job id string. The job's own timeout
-    is generous (default 30 min).
+    Args mirror `handoff` (including optional `rotate` and `allowed_backends`).
+    Returns a short job id string. The job's own timeout is generous (default
+    30 min).
 
-    To collect the result, prefer `handoff_wait(job_id)` — it blocks until the
+    To collect the result, prefer `handoff_wait(job_id)`: it blocks until the
     job is finished and returns it, so you get woken up instead of guessing a
     polling cadence. Use `handoff_status(job_id)` only when you actually want a
     mid-flight progress peek. If you would rather keep working in the meantime,
     wait on the sentinel file in a background shell command
-    (`until [ -f <done_sentinel> ]; do sleep 10; done`) — that command finishes
+    (`until [ -f <done_sentinel> ]; do sleep 10; done`): that command finishes
     when the job does, which is what makes the harness notify you. Never poll a
     file the job does not create: a loop that never exits never notifies.
     """
     try:
         job_id = core.start_job(
             backend, prompt, files=files, model=model, cwd=cwd, approve=approve,
+            rotate=rotate, allowed_backends=allowed_backends,
         )
     except HandoffError as e:
         return f"[handoff error] {e}"
     return (
         f"Started {backend} job {job_id}.\n"
-        f"  Collect it:  handoff_wait(job_id='{job_id}')   ← blocks until done\n"
+        f"  Collect it:  handoff_wait(job_id='{job_id}')   (blocks until done)\n"
         f"  Peek at it:  handoff_status(job_id='{job_id}')\n"
         f"  Sentinel:    {core.sentinel_for(job_id)}  (appears when finished)"
     )
@@ -253,6 +266,8 @@ def handoff_map(
     backend: str = "codex",
     cwd: str | None = None,
     approve: bool = False,
+    rotate: bool | None = None,
+    allowed_backends: list[str] | None = None,
 ) -> str:
     """Fan several tasks out to peer agents CONCURRENTLY and return one group handle.
 
@@ -264,7 +279,7 @@ def handoff_map(
     Args:
         tasks: One dict per task. `prompt` is required; optional per-task keys
             are `backend`, `files`, `model`, `label` (a short tag that keeps the
-            result set readable). Each prompt must be fully self-contained — peer
+            result set readable). Each prompt must be fully self-contained: peer
             agents share none of this conversation's context and none of each
             other's.
         backend: Default backend for tasks that don't name their own. Mixing is
@@ -272,9 +287,14 @@ def handoff_map(
             `antigravity` for genuinely independent opinions.
         cwd: Default project directory tasks may read.
         approve: Allow edits (default False = read-only, right for reviews).
+        rotate: Opt in to automatic fallback to another allowed provider on
+            quota or sign-in failure (default None uses HANDOFF_ROTATE, off by
+            default).
+        allowed_backends: Optional allowlist of providers permitted to receive
+            these requests (defaults to HANDOFF_ALLOWED_PROVIDERS if set).
 
     Returns JSON with `group_id`, the per-task `jobs` (each with its own
-    `job_id`), and `group_sentinel` — a single file that appears once ALL tasks
+    `job_id`), and `group_sentinel`: a single file that appears once ALL tasks
     are terminal. Collect with `handoff_group_wait(group_id)`, or keep working
     and wait on the group sentinel from one background shell command:
         until [ -f <group_sentinel> ]; do sleep 10; done
@@ -282,7 +302,10 @@ def handoff_map(
     """
     try:
         return json.dumps(
-            core.start_group(tasks, backend=backend, cwd=cwd, approve=approve),
+            core.start_group(
+                tasks, backend=backend, cwd=cwd, approve=approve,
+                rotate=rotate, allowed_backends=allowed_backends,
+            ),
             indent=2,
         )
     except HandoffError as e:

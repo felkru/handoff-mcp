@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Project dir the agent may read for context.")
     p.add_argument("--approve", action="store_true",
                    help="Allow the agent to make edits (default: read-only).")
+    p.add_argument("--rotate", action=argparse.BooleanOptionalAction, default=None,
+                   help="Allow automatic fallback to another provider on quota or sign-in failure "
+                        "(default: off; also via HANDOFF_ROTATE=1).")
+    p.add_argument("--allow-provider", action="append", default=None, dest="allowed_backends",
+                   help="Restrict which providers may receive this request (repeatable or "
+                        "comma-separated, e.g. --allow-provider codex; also via HANDOFF_ALLOWED_PROVIDERS).")
     p.add_argument("--timeout", type=int, default=core.DEFAULT_TIMEOUT,
                    help="Seconds before abort.")
     p.add_argument("--async", action="store_true", dest="is_async",
@@ -55,10 +61,23 @@ def _apply_effort(args) -> None:
         os.environ["HANDOFF_CODEX_EFFORT"] = args.effort
 
 
+def _recipient_notice(args) -> str:
+    allowlist = core.parse_allowed_backends(args.allowed_backends)
+    core._check_provider_allowed(args.backend, allowlist)
+    use_rotation = core.resolve_rotation(args.rotate)
+    if use_rotation:
+        allowed_label = ", ".join(allowlist) if allowlist is not None else ", ".join(core.BACKENDS)
+        fallback_desc = f"fallback: on, allowed providers: {allowed_label}"
+    else:
+        fallback_desc = "fallback: off, only this provider"
+    return f"Recipient: {args.backend} ({fallback_desc})"
+
+
 def _run_async(args) -> int:
     job_id = core.start_job(
         args.backend, args.prompt, files=args.files, model=args.model,
-        cwd=args.cwd, approve=args.approve,
+        cwd=args.cwd, approve=args.approve, rotate=args.rotate,
+        allowed_backends=args.allowed_backends,
     )
     print(f"job {job_id} ({args.backend}) started", file=sys.stderr)
     seen = 0
@@ -95,11 +114,13 @@ def main() -> int:
         return 2
 
     try:
+        print(_recipient_notice(args), file=sys.stderr)
         if args.is_async:
             return _run_async(args)
         result = core.run_backend(
             args.backend, args.prompt, files=args.files, model=args.model,
             cwd=args.cwd, approve=args.approve, timeout=args.timeout,
+            rotate=args.rotate, allowed_backends=args.allowed_backends,
         )
     except core.HandoffError as e:
         print(f"error: {e}", file=sys.stderr)

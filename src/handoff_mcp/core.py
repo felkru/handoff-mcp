@@ -26,6 +26,7 @@ receive incremental status while the peer agent works.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -36,6 +37,8 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+log = logging.getLogger("handoff-mcp")
 
 # ── configuration ──────────────────────────────────────────────────────────
 
@@ -500,43 +503,126 @@ def _tail_file(path, n: int) -> str:
 _RUNNERS = {"codex": _run_codex, "antigravity": _run_antigravity}
 
 
-def run_backend(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
-                timeout=DEFAULT_TIMEOUT, approve=False, log_path=None,
-                rotate=True) -> str:
-    """Run `backend`, falling back to the other one if this one is out of quota.
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
-    The two backends bill to separate subscription pools, so an exhausted quota
-    on one says nothing about the other — rotating is nearly free and usually
-    rescues the call. Rotation happens ONLY on exhaustion-shaped failures: a
-    genuine task error is re-raised immediately, because silently re-running a
-    failing task on a second model would double the cost and muddy the report.
 
-    Raises HandoffExhausted (message begins with FALLBACK_MARKER) when no
-    eligible backend is reachable, which is the caller's signal to fall back to
-    a native Claude subagent.
+def resolve_rotation(rotate: bool | None = None) -> bool:
+    """Resolve whether cross-provider fallback is enabled (default: False)."""
+    if rotate is None:
+        return _env_truthy("HANDOFF_ROTATE")
+    return bool(rotate)
+
+
+def parse_allowed_backends(
+    allowed: list[str] | tuple[str, ...] | str | None = None,
+) -> list[str] | None:
+    """Parse and validate an explicit provider allowlist, if configured.
+
+    Reads ``HANDOFF_ALLOWED_PROVIDERS`` (comma-separated) when ``allowed`` is
+    None. Returns None when no allowlist is set.
     """
+    if allowed is None:
+        env_raw = os.environ.get("HANDOFF_ALLOWED_PROVIDERS", "").strip()
+        if not env_raw:
+            return None
+        raw_items = [env_raw]
+    elif isinstance(allowed, str):
+        raw_items = [allowed]
+    else:
+        raw_items = list(allowed)
+
+    parsed: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name not in BACKENDS:
+                raise HandoffError(
+                    f"Unknown provider {name!r} in allowed providers. "
+                    f"Choose from: {', '.join(BACKENDS)}."
+                )
+            if name not in parsed:
+                parsed.append(name)
+
+    if not parsed:
+        raise HandoffError(
+            f"Allowed providers list is empty. Choose from: {', '.join(BACKENDS)}."
+        )
+    return parsed
+
+
+def _check_provider_allowed(backend: str, allowlist: list[str] | None) -> None:
+    if allowlist is not None and backend not in allowlist:
+        raise HandoffError(
+            f"Provider '{backend}' is not in the allowed providers list "
+            f"({', '.join(allowlist)}). Choose an allowed provider or update "
+            f"--allow-provider / HANDOFF_ALLOWED_PROVIDERS."
+        )
+
+
+def _format_result(provider: str, text: str, *, requested: str, approve: bool) -> str:
+    if provider != requested:
+        header = f"[handoff: provider={provider}, rotated from {requested}]"
+    else:
+        header = f"[handoff: provider={provider}]"
+    return f"{header}\n\n{text}"
+
+
+def _run_backend_with_meta(
+    backend,
+    prompt,
+    *,
+    files=None,
+    model=DEFAULT_MODEL,
+    cwd=None,
+    timeout=DEFAULT_TIMEOUT,
+    approve=False,
+    log_path=None,
+    rotate: bool | None = None,
+    allowed_backends: list[str] | tuple[str, ...] | str | None = None,
+) -> tuple[str, str]:
+    """Run ``backend`` and return ``(provider_used, formatted_result)``."""
     if backend not in _RUNNERS:
         raise HandoffError(f"Unknown backend {backend!r}. Choose one of {BACKENDS}.")
     if not prompt or not prompt.strip():
         raise HandoffError("prompt must be non-empty")
 
+    allowlist = parse_allowed_backends(allowed_backends)
+    _check_provider_allowed(backend, allowlist)
+    use_rotation = resolve_rotation(rotate)
+
     order = [backend]
-    if rotate:
-        order += [b for b in BACKENDS if b != backend and _eligible(b, files)]
+    skipped: list[str] = []
+    if use_rotation:
+        for b in BACKENDS:
+            if b == backend:
+                continue
+            if allowlist is not None and b not in allowlist:
+                skipped.append(f"{b} (not in allowed providers)")
+            elif not _eligible(b, files):
+                skipped.append(f"{b} (does not support attached file type)")
+            else:
+                order.append(b)
 
     refusals: list[str] = []
     for attempt, b in enumerate(order):
         try:
-            return _RUNNERS[b](
+            raw = _RUNNERS[b](
                 prompt, files=files or [], model=model if b == backend else "",
                 cwd=cwd, timeout=timeout, log_path=log_path, approve=approve,
             )
+            return b, _format_result(b, raw, requested=backend, approve=approve)
         except HandoffError as e:
             if not _is_exhaustion(str(e)):
-                raise  # real task failure — surface it, never mask by rotating
+                raise  # real task failure: surface it, never mask by rotating
             refusals.append(f"{b}: {e}")
             if attempt + 1 < len(order):
-                log_note = f"\n[handoff] {b} out of quota, rotating to {order[attempt + 1]}\n"
+                log_note = (
+                    f"\n[handoff] {b} unavailable (quota/sign-in), "
+                    f"rotating to {order[attempt + 1]}\n"
+                )
                 if log_path:
                     try:
                         with open(log_path, "a", encoding="utf-8") as fh:
@@ -544,12 +630,69 @@ def run_backend(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
                     except OSError:
                         pass
 
+    if not use_rotation:
+        others = [b for b in BACKENDS if b != backend]
+        other_cmd = f"handoff {others[0]} ..." if others else "another provider"
+        raise HandoffExhausted(
+            FALLBACK_MARKER
+            + f"\nProvider '{backend}' failed because of a quota limit or sign-in issue:\n  "
+            + "\n  ".join(refusals)
+            + "\nCross-provider fallback is off by default, so your request was not sent to another provider."
+            + "\nHow to retry:"
+            + "\n  - Check status and sign-in: handoff --status"
+            + f"\n  - Retry directly on another provider: {other_cmd}"
+            + f"\n  - Or opt in to automatic fallback: pass --rotate (or set HANDOFF_ROTATE=1)"
+            + f" with --allow-provider {','.join(BACKENDS)} (or HANDOFF_ALLOWED_PROVIDERS)."
+        )
+
+    skip_note = (
+        "\nSkipped providers: " + ", ".join(skipped)
+        if skipped
+        else ""
+    )
     raise HandoffExhausted(
         FALLBACK_MARKER
-        + "\nEvery peer backend refused for quota/auth reasons:\n  "
+        + "\nEvery allowed peer backend refused for quota/sign-in reasons:\n  "
         + "\n  ".join(refusals)
-        + "\nRe-run this task with the native Agent tool instead; do not retry handoff."
+        + skip_note
+        + "\nCheck 'handoff --status' or re-run this task with the native Agent tool instead."
     )
+
+
+def run_backend(
+    backend,
+    prompt,
+    *,
+    files=None,
+    model=DEFAULT_MODEL,
+    cwd=None,
+    timeout=DEFAULT_TIMEOUT,
+    approve=False,
+    log_path=None,
+    rotate: bool | None = None,
+    allowed_backends: list[str] | tuple[str, ...] | str | None = None,
+) -> str:
+    """Run ``backend`` and return its formatted answer (including provider used).
+
+    Cross-provider fallback is OFF by default so requests are only sent to the
+    provider explicitly asked for. Callers may opt in with ``rotate=True`` (or
+    ``HANDOFF_ROTATE=1``), and optionally restrict eligible recipients with
+    ``allowed_backends`` (or ``HANDOFF_ALLOWED_PROVIDERS``). Rotation happens
+    ONLY on quota/sign-in failures, never on genuine task errors.
+    """
+    _, formatted = _run_backend_with_meta(
+        backend,
+        prompt,
+        files=files,
+        model=model,
+        cwd=cwd,
+        timeout=timeout,
+        approve=approve,
+        log_path=log_path,
+        rotate=rotate,
+        allowed_backends=allowed_backends,
+    )
+    return formatted
 
 
 # ── job registry (async status) ──────────────────────────────────────────────
@@ -567,6 +710,7 @@ class Job:
     log_path: str = ""
     group: str | None = None   # set when the job is part of a start_group fan-out
     label: str = ""            # human tag so a fan-out result set stays readable
+    provider_used: str | None = None  # actual provider that produced the result
 
     def public(self, tail: int = 40) -> dict:
         d = asdict(self)
@@ -619,8 +763,11 @@ def _persist(job: Job) -> None:
 
 def _worker(job: Job, kwargs: dict) -> None:
     try:
-        result = run_backend(job.backend, log_path=Path(job.log_path), **kwargs)
+        provider_used, result = _run_backend_with_meta(
+            job.backend, log_path=Path(job.log_path), **kwargs
+        )
         with _LOCK:
+            job.provider_used = provider_used
             job.result, job.state, job.finished = result, "done", time.time()
     except Exception as e:  # noqa: BLE001 - surface any failure to the poller
         with _LOCK:
@@ -632,9 +779,15 @@ def _worker(job: Job, kwargs: dict) -> None:
 
 
 def start_job(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
-              timeout=JOB_TIMEOUT, approve=False, group=None, label="") -> str:
+              timeout=JOB_TIMEOUT, approve=False, group=None, label="",
+              rotate: bool | None = None,
+              allowed_backends: list[str] | tuple[str, ...] | str | None = None) -> str:
     if backend not in _RUNNERS:
         raise HandoffError(f"Unknown backend {backend!r}. Choose one of {BACKENDS}.")
+    if not prompt or not prompt.strip():
+        raise HandoffError("prompt must be non-empty")
+    allowlist = parse_allowed_backends(allowed_backends)
+    _check_provider_allowed(backend, allowlist)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex[:12]
     log_path = JOBS_DIR / f"{job_id}.log"
@@ -647,7 +800,8 @@ def start_job(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
     _sentinel_path(job_id).unlink(missing_ok=True)
     _persist(job)
     kwargs = dict(prompt=prompt, files=files, model=model, cwd=cwd,
-                  timeout=timeout, approve=approve)
+                  timeout=timeout, approve=approve, rotate=rotate,
+                  allowed_backends=allowlist)
     threading.Thread(target=_worker, args=(job, kwargs), daemon=True).start()
     return job_id
 
@@ -728,7 +882,8 @@ def list_jobs(limit: int = 10) -> list[dict]:
 
     ordered = sorted(rows.values(), key=lambda d: d.get("started", 0.0), reverse=True)
     return [
-        {"id": d["id"], "backend": d.get("backend"), "state": d.get("state"),
+        {"id": d["id"], "backend": d.get("backend"),
+         "provider_used": d.get("provider_used"), "state": d.get("state"),
          "group": d.get("group"),
          "elapsed_s": round((d.get("finished") or time.time()) - d.get("started", 0.0), 1),
          "prompt": (d.get("prompt") or "")[:80]}
@@ -748,7 +903,9 @@ def group_sentinel_for(group_id: str) -> str:
 
 
 def start_group(specs: list[dict], *, backend: str | None = None, cwd=None,
-                approve: bool = False, timeout: int = JOB_TIMEOUT) -> dict:
+                approve: bool = False, timeout: int = JOB_TIMEOUT,
+                rotate: bool | None = None,
+                allowed_backends: list[str] | tuple[str, ...] | str | None = None) -> dict:
     """Fan a list of tasks out concurrently and return one group handle.
 
     This is the parity feature for spawning several native subagents at once:
@@ -761,10 +918,11 @@ def start_group(specs: list[dict], *, backend: str | None = None, cwd=None,
     """
     if not specs:
         raise HandoffError("specs must be a non-empty list")
+    allowlist = parse_allowed_backends(allowed_backends)
     group_id = uuid.uuid4().hex[:8]
     _group_sentinel(group_id).unlink(missing_ok=True)
 
-    started: list[dict] = []
+    # Validate all specs before starting any background threads.
     for i, spec in enumerate(specs):
         prompt = (spec.get("prompt") or "").strip()
         if not prompt:
@@ -774,10 +932,17 @@ def start_group(specs: list[dict], *, backend: str | None = None, cwd=None,
             raise HandoffError(
                 f"specs[{i}]: unknown backend {b!r}. Choose one of {BACKENDS}."
             )
+        _check_provider_allowed(b, allowlist)
+
+    started: list[dict] = []
+    for i, spec in enumerate(specs):
+        prompt = (spec.get("prompt") or "").strip()
+        b = spec.get("backend") or backend
         job_id = start_job(
             b, prompt, files=spec.get("files"), model=spec.get("model", DEFAULT_MODEL),
             cwd=spec.get("cwd", cwd), approve=approve, timeout=timeout,
             group=group_id, label=spec.get("label") or f"task{i + 1}",
+            rotate=rotate, allowed_backends=allowlist,
         )
         started.append({"job_id": job_id, "backend": b,
                         "label": spec.get("label") or f"task{i + 1}"})
