@@ -630,8 +630,9 @@ def _run_backend_with_meta(
                         pass
 
     if not use_rotation:
-        others = [b for b in BACKENDS if b != backend]
-        other_cmd = f"handoff {others[0]} ..." if others else "another provider"
+        others = [b for b in BACKENDS if b != backend and (allowlist is None or b in allowlist)]
+        other_cmd = (f"handoff {others[0]} ... (only if you agree to send this material there)"
+                     if others else "none allowed by your provider list")
         raise HandoffExhausted(
             FALLBACK_MARKER
             + f"\nProvider '{backend}' failed because of a quota limit or sign-in issue:\n  "
@@ -1048,7 +1049,9 @@ def backends_status(*, include_maintainer: bool = False) -> dict:
             else "off (opt-in via --rotate or HANDOFF_ROTATE=1)"
         ),
         "allowed_providers": (
-            allowlist if allowlist is not None else "requested provider only (no allowlist set)"
+            allowlist if allowlist is not None else (
+                "any provider (rotation on, no allowlist set)" if resolve_rotation(None)
+                else "requested provider only (no allowlist set)")
         ),
     }
     if include_maintainer:
