@@ -130,12 +130,15 @@ def handoff(
         files: Absolute/~ paths to attach. codex: text + images. antigravity:
             text, images, and PDFs.
         model: Optional model id override; empty = the CLI's own default.
-        cwd: A project directory the agent may read for extra context. The
-            process itself runs in a throwaway temp dir; originals are never
-            modified unless you set `approve=True`.
-        approve: Allow the agent to actually make edits (codex: workspace-write
-            sandbox; antigravity: accept-edits). Default False = read-only,
-            right for reviews/opinions.
+        cwd: A project directory the agent may inspect. With codex and
+            `approve=False`, Codex enforces a read-only sandbox. With
+            antigravity, default mode is advisory read-only, not sandboxed:
+            avoid passing sensitive directories to antigravity unless you
+            accept that writes are not hard-blocked.
+        approve: Allow the agent to make edits (codex: workspace-write sandbox;
+            antigravity: accept-edits, not sandboxed). Default False uses
+            read-only (sandboxed) on codex, and advisory read-only, not
+            sandboxed on antigravity.
         timeout: Seconds before abort.
         rotate: Opt in to automatic fallback to another allowed provider on
             quota or sign-in failure. Default None uses HANDOFF_ROTATE (off by
@@ -285,8 +288,10 @@ def handoff_map(
         backend: Default backend for tasks that don't name their own. Mixing is
             useful and encouraged: send the same artefact to both `codex` and
             `antigravity` for genuinely independent opinions.
-        cwd: Default project directory tasks may read.
-        approve: Allow edits (default False = read-only, right for reviews).
+        cwd: Default project directory tasks may inspect (note: antigravity
+            default mode is advisory read-only, not sandboxed).
+        approve: Allow edits. Default False uses read-only (sandboxed) on
+            codex, and advisory read-only, not sandboxed on antigravity.
         rotate: Opt in to automatic fallback to another allowed provider on
             quota or sign-in failure (default None uses HANDOFF_ROTATE, off by
             default).

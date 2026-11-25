@@ -343,11 +343,12 @@ def _run_antigravity(prompt, *, files, model, cwd, timeout, log_path, approve) -
             refs.append(f"@{name}")
         full_prompt = ("\n".join(refs) + "\n\n" + prompt) if refs else prompt
 
-        # agy headless can't prompt for tool permissions, so it auto-DENIES —
-        # which blocks even reading an attached @file. Auto-approve is safe here
-        # because the process runs in a throwaway temp workspace holding only
-        # *copies*. Edits are gated by mode: `plan` = strictly read-only (right
-        # for reviews/opinions), `accept-edits` only when the caller opts in.
+        # agy headless (-p) cannot prompt for tool permissions: without
+        # --dangerously-skip-permissions it stops before reading attached @files.
+        # Verified empirically: --mode plan (even with --sandbox) is prompt-level
+        # guidance only and does NOT block write_file from creating files. We
+        # therefore keep this invocation for compatibility and label the mode
+        # honestly everywhere as "advisory read-only, not sandboxed".
         argv = [binary, "-p", full_prompt, "--dangerously-skip-permissions",
                 "--mode", "accept-edits" if approve else "plan"]
         if model:
@@ -562,11 +563,21 @@ def _check_provider_allowed(backend: str, allowlist: list[str] | None) -> None:
         )
 
 
+def mode_label(backend: str, approve: bool) -> str:
+    """Honest execution-mode label for results, help, and status output."""
+    if backend == "codex":
+        return "write-approved (workspace-write sandbox)" if approve else "read-only (sandboxed)"
+    if backend == "antigravity":
+        return "write-approved (not sandboxed)" if approve else "advisory read-only, not sandboxed"
+    return "write-approved" if approve else "read-only"
+
+
 def _format_result(provider: str, text: str, *, requested: str, approve: bool) -> str:
+    mode = mode_label(provider, approve)
     if provider != requested:
-        header = f"[handoff: provider={provider}, rotated from {requested}]"
+        header = f"[handoff: provider={provider}, rotated from {requested}, mode={mode}]"
     else:
-        header = f"[handoff: provider={provider}]"
+        header = f"[handoff: provider={provider}, mode={mode}]"
     return f"{header}\n\n{text}"
 
 
@@ -711,6 +722,7 @@ class Job:
     group: str | None = None   # set when the job is part of a start_group fan-out
     label: str = ""            # human tag so a fan-out result set stays readable
     provider_used: str | None = None  # actual provider that produced the result
+    mode: str = ""             # honest execution mode label for the provider used
 
     def public(self, tail: int = 40) -> dict:
         d = asdict(self)
@@ -768,6 +780,7 @@ def _worker(job: Job, kwargs: dict) -> None:
         )
         with _LOCK:
             job.provider_used = provider_used
+            job.mode = mode_label(provider_used, bool(kwargs.get("approve")))
             job.result, job.state, job.finished = result, "done", time.time()
     except Exception as e:  # noqa: BLE001 - surface any failure to the poller
         with _LOCK:
@@ -794,7 +807,7 @@ def start_job(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
     log_path.write_text("", encoding="utf-8")
     job = Job(id=job_id, backend=backend, prompt=prompt[:200],
               started=time.time(), log_path=str(log_path),
-              group=group, label=label)
+              group=group, label=label, mode=mode_label(backend, approve))
     with _LOCK:
         _JOBS[job_id] = job
     _sentinel_path(job_id).unlink(missing_ok=True)
@@ -1013,7 +1026,8 @@ def backends_status() -> dict:
 
     codex_path = _which(CODEX_BIN)
     codex: dict = {"installed": bool(codex_path), "path": codex_path,
-                   "quota": "OpenAI / ChatGPT subscription"}
+                   "quota": "OpenAI / ChatGPT subscription",
+                   "read_only_enforcement": mode_label("codex", False)}
     if codex_path:
         try:
             v = subprocess.run([codex_path, "--version"], capture_output=True,
@@ -1031,7 +1045,8 @@ def backends_status() -> dict:
 
     agy_path = _which(AGY_BIN)
     agy: dict = {"installed": bool(agy_path), "path": agy_path,
-                 "quota": "Google AI Pro subscription (shared Google pool)"}
+                 "quota": "Google AI Pro subscription (shared Google pool)",
+                 "read_only_enforcement": mode_label("antigravity", False)}
     if agy_path:
         try:
             v = subprocess.run([agy_path, "--version"], capture_output=True,

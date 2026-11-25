@@ -68,10 +68,14 @@ visual, or too large for a normal context window → **antigravity**.
   PDFs. Attachments are **copied** into a throwaway temp workspace — originals
   are never touched.
 - `model` — optional id override; empty = the CLI's own default.
-- `cwd` — a project dir the peer may read for extra context (never written
-  unless `approve=True`).
-- `approve` — allow the peer to make edits (codex `workspace-write`; antigravity
-  `accept-edits`). Default `False` = read-only, right for reviews/opinions.
+- `cwd` - a project folder the peer may inspect. With `codex` (`approve=False`),
+  Codex enforces a `read-only` sandbox. With `antigravity`, default mode is
+  **advisory read-only, not sandboxed**, so avoid passing sensitive folders to
+  `antigravity` unless you accept that writes are not hard-blocked.
+- `approve` - allow the peer to make edits (`codex`: `workspace-write` sandbox;
+  `antigravity`: `accept-edits`, not sandboxed). Default `False` uses sandboxed
+  `read-only` on `codex`, and **advisory read-only, not sandboxed** on
+  `antigravity`.
 - `timeout` — seconds before abort.
 
 ### Async pattern — how to actually get the result back
@@ -203,10 +207,13 @@ CLI (`cli.py`) are thin, DRY wrappers.
   trailing positional prompt).
 - **Antigravity** (`agy`) gates its stdout on `isatty()` (upstream bug: empty
   output in a non-TTY). We run it **inside a pseudo-terminal** and strip the ANSI
-  / spinner noise back out. It also can't prompt for tool permissions headlessly,
-  so we pass `--dangerously-skip-permissions` (safe: throwaway temp workspace
-  with only file *copies*) and gate edits with `--mode plan` (read-only) vs
-  `accept-edits`.
+  / spinner noise back out. It also cannot prompt for tool permissions
+  non-interactively (without `--dangerously-skip-permissions`, it stops before
+  reading attached files), and `--mode plan` is prompt-level guidance rather than
+  a hard write block. Attachments are copied into a temporary folder, but
+  Antigravity runs are **advisory read-only, not sandboxed** (restrict input to
+  approved material and avoid passing sensitive folders via `-C`/`cwd` unless you
+  accept this limit).
 - **Async jobs** run on background threads writing to a log file, so
   `handoff_status` can return live progress and the final result across
   successive tool calls.

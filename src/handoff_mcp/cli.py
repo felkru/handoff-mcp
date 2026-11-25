@@ -34,9 +34,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Codex reasoning effort (low|medium|high|xhigh|max); overrides ~/.codex/config.toml "
                         "(needed when that sets a value the chosen model rejects, e.g. 'none').")
     p.add_argument("-C", "--cwd", default=None,
-                   help="Project dir the agent may read for context.")
+                   help="Project directory the agent may inspect. Note: codex enforces "
+                        "read-only sandbox by default; antigravity is advisory read-only, "
+                        "not sandboxed, so avoid passing sensitive folders to antigravity.")
     p.add_argument("--approve", action="store_true",
-                   help="Allow the agent to make edits (default: read-only).")
+                   help="Allow the agent to make edits. Default without --approve: codex "
+                        "uses read-only (sandboxed); antigravity is advisory read-only, "
+                        "not sandboxed (plan mode is guidance only, not a hard write block).")
     p.add_argument("--rotate", action=argparse.BooleanOptionalAction, default=None,
                    help="Allow automatic fallback to another provider on quota or sign-in failure "
                         "(default: off; also via HANDOFF_ROTATE=1).")
@@ -65,12 +69,13 @@ def _recipient_notice(args) -> str:
     allowlist = core.parse_allowed_backends(args.allowed_backends)
     core._check_provider_allowed(args.backend, allowlist)
     use_rotation = core.resolve_rotation(args.rotate)
+    mode = core.mode_label(args.backend, args.approve)
     if use_rotation:
         allowed_label = ", ".join(allowlist) if allowlist is not None else ", ".join(core.BACKENDS)
         fallback_desc = f"fallback: on, allowed providers: {allowed_label}"
     else:
         fallback_desc = "fallback: off, only this provider"
-    return f"Recipient: {args.backend} ({fallback_desc})"
+    return f"Recipient: {args.backend} (mode: {mode}; {fallback_desc})"
 
 
 def _run_async(args) -> int:
