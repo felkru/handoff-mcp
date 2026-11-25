@@ -52,9 +52,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--async", action="store_true", dest="is_async",
                    help="Run as a background job, tailing status until done.")
     p.add_argument("--status", action="store_true",
-                   help="Print backend install/auth status and exit.")
+                   help="Print backend install/sign-in status and next actions, then exit.")
     p.add_argument("--guidance", action="store_true",
-                   help="Print the model routing guide and exit.")
+                   help="Print the provider capability and routing guide, then exit.")
+    p.add_argument("--maintainer", action="store_true",
+                   help="Include maintainer diagnostics (such as guidance age) with "
+                        "--status or --guidance.")
     return p
 
 
@@ -106,11 +109,17 @@ def main() -> int:
     _apply_effort(args)
 
     if args.status:
-        print(json.dumps(core.backends_status(), indent=2))
+        print(json.dumps(core.backends_status(include_maintainer=args.maintainer), indent=2))
         return 0
     if args.guidance:
+        parts: list[str] = []
+        if args.maintainer:
+            parts.append(core.staleness_banner())
         head = core.quota_headroom()
-        print(core.staleness_banner() + "\n\n" + (head + "\n\n" if head else "") + core.ROUTING_GUIDE)
+        if head:
+            parts.append(head)
+        parts.append(core.ROUTING_GUIDE)
+        print("\n\n".join(parts))
         return 0
 
     if not args.backend or not args.prompt:

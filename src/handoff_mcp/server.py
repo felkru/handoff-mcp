@@ -344,27 +344,31 @@ def handoff_group_status(group_id: str, tail: int = 10) -> str:
 
 
 @mcp.tool()
-def handoff_backends() -> str:
-    """Report each backend's install + auth readiness, its quota pool, and a
-    freshness note for the routing guidance.
+def handoff_backends(include_maintainer: bool = False) -> str:
+    """Report each backend's install/sign-in readiness, read-only enforcement,
+    and concrete next setup action.
 
-    Call this first if a handoff returns an auth/not-found error. The output
-    includes a `staleness` banner reminding the maintainer to refresh the model
-    guidance when new models ship.
+    Call this first if a handoff returns a missing-tool or sign-in error. Pass
+    `include_maintainer=True` to include the guidance-freshness diagnostic.
     """
-    return json.dumps(core.backends_status(), indent=2)
+    return json.dumps(core.backends_status(include_maintainer=include_maintainer), indent=2)
 
 
 @mcp.tool()
-def handoff_guidance() -> str:
-    """Return the model routing guide: which backend is best for which task, and
-    when to hand off aggressively to preserve the Claude/Fable usage limit.
+def handoff_guidance(include_maintainer: bool = False) -> str:
+    """Return the capability-based provider routing guide.
 
-    NOTE TO MAINTAINER: this reflects the model landscape as of
-    core.MODEL_INFO_UPDATED. Update core.ROUTING_GUIDE when new models/CLIs ship.
+    Pass `include_maintainer=True` to prepend the maintainer guidance-age
+    diagnostic.
     """
+    parts: list[str] = []
+    if include_maintainer:
+        parts.append(core.staleness_banner())
     head = core.quota_headroom()
-    return core.staleness_banner() + "\n\n" + (head + "\n\n" if head else "") + core.ROUTING_GUIDE
+    if head:
+        parts.append(head)
+    parts.append(core.ROUTING_GUIDE)
+    return "\n\n".join(parts)
 
 
 def main() -> None:

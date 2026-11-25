@@ -114,82 +114,67 @@ def _eligible(backend: str, files: list[str] | None) -> bool:
     return True
 
 
-# ── model landscape (MAINTAINER: refresh when new models/CLIs ship) ──────────
+# ── model landscape (MAINTAINER: refresh when CLI capabilities change) ───────
 
-# The date this routing guidance was last verified against the model landscape.
-# `backends_status()` surfaces a staleness banner built from it, and the CLI /
-# server repeat the reminder, so the guidance never silently rots.
-MODEL_INFO_UPDATED = "2026-07-21"
+# The date this routing guidance was last reviewed. Maintainers can view the
+# freshness notice with `handoff --status --maintainer` or in debug logs.
+MODEL_INFO_UPDATED = "2026-11-24"
 
-# How stale the guidance may get before the banner escalates from a note to a
-# warning (days).
+# How old the guidance may get before maintainer diagnostics escalate to a warning.
 _STALE_AFTER_DAYS = 120
 
-# Concise, opinionated routing guide baked into the tool docs so the calling
-# model knows *when* to hand off and *to which* backend. Rewrite this whenever
-# a new model or CLI meaningfully changes the picture.
+# Capability-based routing guide (plain English, no brittle model-version scores).
 ROUTING_GUIDE = f"""\
-Handoff routing guide (verified {MODEL_INFO_UPDATED}; MAINTAINER: update when
-new models/CLIs ship):
+Handoff routing guide (reviewed {MODEL_INFO_UPDATED}):
 
-BE AGGRESSIVE ABOUT HANDING OFF. This session runs on the user's Claude (Fable)
-subscription, which has a finite usage limit. When that limit is getting close
-(the harness warns you, or a long/expensive task is coming up), prefer handing
-work to a backend below instead of spending Fable budget — especially for work
-another model does at least as well (bulk review, long reads, second opinions,
-mechanical agentic coding). Each backend runs on a SEPARATE subscription pool,
-so a handoff conserves Fable quota at no extra cost to the user.
+Use handoff to get an independent second opinion or offload work to a separate
+AI assistant CLI on its own account. Having a paid web subscription does not
+install or sign in the local CLI: run `handoff --status` first to check what is
+ready on this Mac.
 
-Pick the backend by task:
+Supported providers and capabilities:
 
-• codex  (OpenAI GPT-5.x-Codex, via ChatGPT login → OpenAI quota)
-    Best at: agentic / terminal / CLI coding (Terminal-Bench ~77% vs Gemini
-    ~54%), long-horizon autonomous work, large refactors & migrations,
-    adversarial CODE review and bug hunting, cybersecurity, long-context
-    RELIABILITY (holds instructions over big inputs).
-    Weak at: images / diagrams / UI mockups (text-specialized); the Codex
-    surface caps context ~400K.
-    Reach for it: "review this diff/codebase", "hunt for the bug", "refactor X",
-    "is this argument sound" when the artifact is code/text.
+- codex (OpenAI Codex CLI via `codex exec`):
+    Account: separate OpenAI / ChatGPT CLI sign-in (`codex login`).
+    Attachments: plain text files and images (not PDFs).
+    Read-only mode: read-only (sandboxed) by default; edits require `--approve`.
+    Good fit for: reviewing text, arguments, or code, checking diffs, and
+    inspecting a project folder read-only.
 
-• antigravity  (Google Gemini 3 Pro via `agy`, Google AI Pro login → Google
-    quota; successor to the retired `gemini` CLI)
-    Best at: VISUAL feedback (screenshots, diagrams, charts, UI, PDFs — natively
-    multimodal), VERY long context (1M–2M tokens: whole monorepos / long docs),
-    novel reasoning puzzles, cost-sensitive bulk work.
-    Weak at: terminal-agentic coding; the `agy` CLI is finicky headless (we run
-    it under a PTY to work around its isatty output bug).
-    Reach for it: "what's wrong with this screenshot/design", "read this 400-page
-    PDF and …", "analyze this entire repo at once".
+- antigravity (Google Antigravity CLI via `agy`):
+    Account: separate Google CLI sign-in (`agy`).
+    Attachments: plain text files, images, and PDFs.
+    Read-only mode: advisory read-only, not sandboxed (its CLI requires
+    permission bypass to run non-interactively, and plan mode is guidance only).
+    Avoid passing sensitive project folders with `-C` unless you accept this.
+    Good fit for: reviewing PDFs, screenshots, diagrams, and very large files.
 
-Rule of thumb: code/agentic/second-opinion-on-text → codex. Anything visual, or
-anything too large for a normal context window → antigravity. When near the
-Fable limit, lower the bar for handing off in either direction.
+Routing and privacy policy:
+- By default, handoff sends your request ONLY to the provider you ask for.
+  If that provider fails due to quota or sign-in, handoff stops and tells you
+  how to fix or retry instead of silently sending your material elsewhere.
+- Only opt in to automatic fallback (`--rotate` or `HANDOFF_ROTATE=1`) with an
+  explicit allowlist (`--allow-provider` or `HANDOFF_ALLOWED_PROVIDERS`) when
+  your data policy permits sending the material to every listed provider.
 """
 
 
 def staleness_banner() -> str:
-    """A one-line freshness notice; escalates to a warning past the threshold.
-
-    Kept deliberately simple (no wall-clock math beyond a date diff) so it is
-    cheap to compute on every status call.
-    """
+    """A one-line freshness notice for maintainers (kept out of default output)."""
     try:
         updated = time.strptime(MODEL_INFO_UPDATED, "%Y-%m-%d")
         age_days = (time.time() - time.mktime(updated)) / 86400
     except (ValueError, OverflowError):
-        return f"Model routing guidance dated {MODEL_INFO_UPDATED}."
+        return f"Routing guidance dated {MODEL_INFO_UPDATED}."
     if age_days > _STALE_AFTER_DAYS:
         return (
-            f"⚠️  MAINTAINER ACTION: routing guidance is {int(age_days)} days old "
-            f"(since {MODEL_INFO_UPDATED}). New Gemini/GPT/Codex versions have "
-            f"likely shipped — review ROUTING_GUIDE and MODEL_INFO_UPDATED in "
-            f"handoff_mcp/core.py and refresh the strengths/weaknesses."
+            f"MAINTAINER ACTION: routing guidance is {int(age_days)} days old "
+            f"(since {MODEL_INFO_UPDATED}). Review ROUTING_GUIDE and "
+            f"MODEL_INFO_UPDATED in handoff_mcp/core.py."
         )
     return (
-        f"Model routing guidance verified {MODEL_INFO_UPDATED} "
-        f"({int(age_days)}d ago). Update ROUTING_GUIDE in core.py when new "
-        f"models/CLIs appear."
+        f"Routing guidance reviewed {MODEL_INFO_UPDATED} "
+        f"({int(age_days)}d ago)."
     )
 
 
@@ -283,8 +268,9 @@ def _run_codex(prompt, *, files, model, cwd, timeout, log_path, approve) -> str:
     binary = _which(CODEX_BIN)
     if not binary:
         raise HandoffError(
-            "codex CLI not found. Install it (`npm i -g @openai/codex` or "
-            "`brew install codex`) and run `codex login`."
+            "codex CLI not found. Install it with 'brew install codex' "
+            "(or 'npm install -g @openai/codex'; see "
+            "https://developers.openai.com/codex/cli), then run 'codex login'."
         )
     images, text_files, other = _classify(files)
     if other:
@@ -328,8 +314,10 @@ def _run_antigravity(prompt, *, files, model, cwd, timeout, log_path, approve) -
     binary = _which(AGY_BIN)
     if not binary:
         raise HandoffError(
-            "agy (Antigravity CLI) not found. Install with "
-            "`brew install --cask antigravity-cli` and run `agy` once to log in."
+            "agy (Antigravity CLI) not found. Install it with "
+            "'brew install --cask antigravity-cli' (see "
+            "https://antigravity.google/docs/getting-started), then run "
+            "'agy' once to sign in."
         )
     with tempfile.TemporaryDirectory(prefix="handoff-agy-") as tmp:
         workspace = Path(tmp)
@@ -1018,16 +1006,64 @@ def wait_group(group_id: str, timeout: float = 1800.0, tail: int = 10) -> dict:
 
 # ── auth / readiness ─────────────────────────────────────────────────────────
 
-def backends_status() -> dict:
+_CODEX_INSTALL_CMD = "brew install codex (or: npm install -g @openai/codex)"
+_CODEX_INSTALL_DOCS = "https://developers.openai.com/codex/cli"
+_CODEX_SIGNIN_CMD = "codex login"
+
+_AGY_INSTALL_CMD = "brew install --cask antigravity-cli"
+_AGY_INSTALL_DOCS = "https://antigravity.google/docs/getting-started"
+_AGY_SIGNIN_CMD = "agy"
+
+
+def _codex_auth_ok(returncode: int, output: str) -> bool:
+    low = output.lower()
+    return (
+        returncode == 0
+        and "logged in" in low
+        and "not logged in" not in low
+        and "expired" not in low
+    )
+
+
+def backends_status(*, include_maintainer: bool = False) -> dict:
+    """Return install and sign-in status with concrete next actions per tool.
+
+    The maintainer guidance-staleness banner is logged at debug level and only
+    included in the returned dict when ``include_maintainer=True``.
+    """
+    banner = staleness_banner()
+    log.debug("handoff guidance status: %s", banner)
+
+    allowlist = None
+    try:
+        allowlist = parse_allowed_backends(None)
+    except HandoffError:
+        allowlist = None
+
     out: dict = {
-        "guidance_updated": MODEL_INFO_UPDATED,
-        "staleness": staleness_banner(),
+        "guidance_reviewed": MODEL_INFO_UPDATED,
+        "rotation_default": (
+            "on (HANDOFF_ROTATE is enabled)"
+            if resolve_rotation(None)
+            else "off (opt-in via --rotate or HANDOFF_ROTATE=1)"
+        ),
+        "allowed_providers": (
+            allowlist if allowlist is not None else "requested provider only (no allowlist set)"
+        ),
     }
+    if include_maintainer:
+        out["staleness"] = banner
 
     codex_path = _which(CODEX_BIN)
-    codex: dict = {"installed": bool(codex_path), "path": codex_path,
-                   "quota": "OpenAI / ChatGPT subscription",
-                   "read_only_enforcement": mode_label("codex", False)}
+    codex: dict = {
+        "installed": bool(codex_path),
+        "path": codex_path,
+        "quota": "Separate OpenAI / ChatGPT account (subscription or API billing)",
+        "read_only_enforcement": mode_label("codex", False),
+        "install_command": _CODEX_INSTALL_CMD,
+        "install_docs": _CODEX_INSTALL_DOCS,
+        "signin_command": _CODEX_SIGNIN_CMD,
+    }
     if codex_path:
         try:
             v = subprocess.run([codex_path, "--version"], capture_output=True,
@@ -1036,17 +1072,40 @@ def backends_status() -> dict:
             s = subprocess.run([codex_path, "login", "status"], capture_output=True,
                                text=True, timeout=15)
             line = (s.stdout + s.stderr).strip()
-            codex["authed"] = "logged in" in line.lower()
+            codex["authed"] = _codex_auth_ok(s.returncode, line)
             codex["auth_detail"] = line.splitlines()[0] if line else ""
         except Exception:  # noqa: BLE001
             codex["authed"] = None
     codex["ready"] = bool(codex_path) and codex.get("authed") is True
+    if not codex_path:
+        codex["next_action"] = (
+            f"Install Codex with '{_CODEX_INSTALL_CMD}' "
+            f"(docs: {_CODEX_INSTALL_DOCS}), then run '{_CODEX_SIGNIN_CMD}' to sign in."
+        )
+    elif codex.get("authed") is False:
+        codex["next_action"] = (
+            f"Sign in (or refresh an expired sign-in) by running '{_CODEX_SIGNIN_CMD}' "
+            "in Terminal, then verify with 'codex login status' or 'handoff --status'."
+        )
+    elif codex.get("authed") is None:
+        codex["next_action"] = (
+            "Could not check Codex sign-in automatically. Run 'codex login status' "
+            f"in Terminal, and run '{_CODEX_SIGNIN_CMD}' if needed."
+        )
+    else:
+        codex["next_action"] = "Ready. Test with: handoff codex \"Reply with OK\""
     out["codex"] = codex
 
     agy_path = _which(AGY_BIN)
-    agy: dict = {"installed": bool(agy_path), "path": agy_path,
-                 "quota": "Google AI Pro subscription (shared Google pool)",
-                 "read_only_enforcement": mode_label("antigravity", False)}
+    agy: dict = {
+        "installed": bool(agy_path),
+        "path": agy_path,
+        "quota": "Separate Google account (Google AI Pro subscription or API key)",
+        "read_only_enforcement": mode_label("antigravity", False),
+        "install_command": _AGY_INSTALL_CMD,
+        "install_docs": _AGY_INSTALL_DOCS,
+        "signin_command": _AGY_SIGNIN_CMD,
+    }
     if agy_path:
         try:
             v = subprocess.run([agy_path, "--version"], capture_output=True,
@@ -1058,9 +1117,28 @@ def backends_status() -> dict:
         gcreds = Path.home() / ".gemini" / "oauth_creds.json"
         agy["authed"] = creds.exists() or gcreds.exists() or bool(
             os.environ.get("ANTIGRAVITY_API_KEY"))
+        agy["auth_detail"] = (
+            "Local sign-in files or API key found (expiry is checked when a request runs)."
+            if agy["authed"]
+            else "No ~/.antigravity or ~/.gemini/oauth_creds.json file found; newer agy versions may store sign-in elsewhere."
+        )
     agy["ready"] = bool(agy_path) and agy.get("authed") is True
-    if agy_path and not agy["ready"]:
-        agy["hint"] = "Run `agy` once and sign in with your Google (Pro) account."
+    if not agy_path:
+        agy["next_action"] = (
+            f"Install Antigravity with '{_AGY_INSTALL_CMD}' "
+            f"(docs: {_AGY_INSTALL_DOCS}), then run '{_AGY_SIGNIN_CMD}' once to sign in."
+        )
+    elif not agy["ready"]:
+        agy["next_action"] = (
+            f"Run '{_AGY_SIGNIN_CMD}' once in Terminal to sign in with your Google "
+            "account (quit with Ctrl+D twice), then test with: "
+            "handoff antigravity \"Reply with OK\""
+        )
+    else:
+        agy["next_action"] = (
+            "Ready (local sign-in files found). Test with: "
+            "handoff antigravity \"Reply with OK\""
+        )
     out["antigravity"] = agy
 
     return out
