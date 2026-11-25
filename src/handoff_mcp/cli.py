@@ -85,7 +85,8 @@ def main() -> int:
         print(json.dumps(core.backends_status(), indent=2))
         return 0
     if args.guidance:
-        print(core.staleness_banner() + "\n\n" + core.ROUTING_GUIDE)
+        head = core.quota_headroom()
+        print(core.staleness_banner() + "\n\n" + (head + "\n\n" if head else "") + core.ROUTING_GUIDE)
         return 0
 
     if not args.backend or not args.prompt:

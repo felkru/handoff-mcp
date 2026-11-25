@@ -335,7 +335,8 @@ def handoff_guidance() -> str:
     NOTE TO MAINTAINER: this reflects the model landscape as of
     core.MODEL_INFO_UPDATED. Update core.ROUTING_GUIDE when new models/CLIs ship.
     """
-    return core.staleness_banner() + "\n\n" + core.ROUTING_GUIDE
+    head = core.quota_headroom()
+    return core.staleness_banner() + "\n\n" + (head + "\n\n" if head else "") + core.ROUTING_GUIDE
 
 
 def main() -> None:

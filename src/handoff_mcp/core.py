@@ -190,6 +190,23 @@ def staleness_banner() -> str:
     )
 
 
+def quota_headroom() -> str:
+    """Which subscription has the most room right now, from `agent-pick --why` (agent-desk/stats, fed by the
+    usage collector behind agents.felkru.com). Felix (2026-11-24): use the Codex, Claude and Gemini quotas about
+    equally. Empty when agent-pick is not installed or has no reading."""
+    exe = shutil.which("agent-pick") or os.path.expanduser("~/.local/bin/agent-pick")
+    if not os.path.exists(exe):
+        return ""
+    try:
+        r = subprocess.run([exe, "--why"], capture_output=True, text=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if not r.stdout.strip():
+        return ""
+    return ("Quota headroom now (agent-pick; use the subscriptions about equally, prefer the one with most room "
+            "unless the task needs a specific model's strength):\n" + r.stdout.rstrip())
+
+
 # ── helpers ────────────────────────────────────────────────────────────────
 
 def _which(binary: str) -> str | None:
