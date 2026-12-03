@@ -1,7 +1,8 @@
 # handoff
 
 A command-line tool (`handoff`) that lets your AI assistant send a prompt to
-another local AI CLI (OpenAI **Codex** or Google **Antigravity**) and print the
+another local AI CLI (OpenAI **Codex**, Google **Antigravity** or Google
+**Gemini CLI**) and print the
 answer, with the name of the AI that wrote it.
 
 > **Formerly handoff-mcp.** Until December 2026 this package also shipped an MCP
@@ -16,10 +17,12 @@ Why you might use it:
 
 - **Independent second opinion:** ask a different provider to review a draft,
   argument, plan, or code diff.
-- **Separate account limits:** Codex uses your OpenAI / ChatGPT CLI account, and
-  Antigravity uses your Google account, separate from your main assistant.
-- **PDF and image review:** Antigravity accepts PDFs, screenshots, and diagrams;
-  Codex accepts text files and images.
+- **Separate account limits:** Codex uses your OpenAI / ChatGPT CLI account;
+  Antigravity and the Gemini CLI use your Google account (the Gemini CLI can
+  also use Vertex AI in your own Google Cloud project), separate from your main
+  assistant.
+- **PDF and image review:** Antigravity and Gemini accept PDFs, screenshots, and
+  diagrams; Codex accepts text files and images.
 - **Long jobs:** `--async` streams the other AI's progress while it works.
 
 ---
@@ -28,12 +31,12 @@ Why you might use it:
 
 Guidance reviewed as of **2026-11-24** (see [Maintenance](#maintenance)).
 
-| | **codex** (`codex exec`) | **antigravity** (`agy`) |
-|---|---|---|
-| Account | Separate OpenAI / ChatGPT CLI sign-in (`codex login`) | Separate Google CLI sign-in (`agy`) |
-| Attachments | Plain text files and images (not PDFs) | Plain text files, images, and PDFs |
-| Default read-only mode | **read-only (sandboxed)** (Codex enforces a read-only sandbox) | **advisory read-only, not sandboxed** (plan mode is guidance only, not a hard write block) |
-| Good fit for | Reviewing text, drafts, arguments, and code; read-only folder inspection | Reviewing PDFs, screenshots, diagrams, and very large files |
+| | **codex** (`codex exec`) | **antigravity** (`agy`) | **gemini** (`gemini`) |
+|---|---|---|---|
+| Account | Separate OpenAI / ChatGPT CLI sign-in (`codex login`) | Separate Google CLI sign-in (`agy`) | Gemini CLI's own Google sign-in or API key, or Vertex AI in your Google Cloud project |
+| Attachments | Plain text files and images (not PDFs) | Plain text files, images, and PDFs | Plain text files, images, and PDFs |
+| Default read-only mode | **read-only (sandboxed)** (Codex enforces a read-only sandbox) | **advisory read-only, not sandboxed** (plan mode is guidance only, not a hard write block) | **read-only (Gemini CLI plan mode, not an OS sandbox)**: the CLI offers only read-only tools |
+| Good fit for | Reviewing text, drafts, arguments, and code; read-only folder inspection | Reviewing PDFs, screenshots, diagrams, and very large files | The same reviews as antigravity, for example when `agy` is not signed in |
 
 Having a paid web subscription (such as ChatGPT Plus or Google AI Pro) does not
 install or sign in the local CLI automatically. You only need to install and
@@ -56,6 +59,11 @@ sign in to the provider(s) you plan to use.
   showing the exact provider actually used and its execution mode, for example:
   `[handoff: provider=codex, mode=read-only (sandboxed)]` or
   `[handoff: provider=antigravity, mode=advisory read-only, not sandboxed]`.
+- **Gemini read-only mode:** `handoff gemini` runs `gemini --approval-mode plan`,
+  in which the Gemini CLI offers only read-only tools. A test asking it to write
+  a file and run a shell command wrote nothing (December 2026). It is the CLI's
+  own rule, not an operating-system sandbox, and the CLI may keep plan notes in
+  its own `~/.gemini/tmp` folder. `--approve` switches to `auto_edit`.
 - **Antigravity read-only limit:** `agy` cannot prompt for tool permissions
   non-interactively, so `handoff` passes `--dangerously-skip-permissions` with
   `--mode plan`. Testing showed that `--mode plan` does not block file writes.
@@ -76,7 +84,10 @@ shell your AI runs in:
   named is out of quota or signed out; `false` or no file means it stops and
   tells you. Errors in the task itself never switch.
 - `providers`: the AIs handoff may send to at all. It also limits direct
-  requests: `handoff antigravity ...` fails if `antigravity` isn't listed.
+  requests: `handoff gemini ...` fails if `gemini` isn't listed. With
+  switching on and no list, handoff switches only between codex and
+  antigravity; gemini joins only when you list it.
+- `gemini`: optional Vertex AI settings for the gemini backend (see setup).
 
 For each setting the command-line flag wins, then the environment variable,
 then this file, then the default (off, no list). A file with a wrong value is
@@ -113,6 +124,23 @@ agy                       # run once, sign in with your Google account, then qui
 ```
 Docs: https://antigravity.google/docs/getting-started
 
+**Gemini CLI (Google):**
+```bash
+brew install gemini-cli
+gemini                    # run once, sign in with your Google account, then quit
+```
+Or use Vertex AI in your own Google Cloud project (billed to that project):
+```bash
+gcloud auth application-default login
+```
+and add your project to `~/.config/handoff/config.json`:
+```json
+{"gemini": {"vertex_project": "YOUR-PROJECT-ID", "vertex_location": "global"}}
+```
+handoff then runs the Gemini CLI with `GOOGLE_GENAI_USE_VERTEXAI=true`,
+`GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` set (location defaults to
+`global`). Docs: https://geminicli.com/docs/
+
 ### 2. Install `handoff`
 
 With CU mac: nothing to do. CU mac installs `~/.local/bin/handoff`, a small
@@ -139,6 +167,7 @@ provider you configured:
 ```bash
 handoff codex "Reply with OK"
 handoff antigravity "Reply with OK"
+handoff gemini "Reply with OK"
 ```
 
 ---
@@ -148,6 +177,9 @@ handoff antigravity "Reply with OK"
 ```bash
 # Review a text or code file with Codex (sandboxed read-only by default)
 handoff codex "Review this draft for unclear claims" -f draft.md
+
+# PDF review with the Gemini CLI (plan mode: read-only tools only)
+handoff gemini "List the deadlines in this PDF" -f document.pdf
 
 # Visual or PDF review with Antigravity (advisory read-only, not sandboxed)
 handoff antigravity "Summarize the key obligations in this PDF" -f document.pdf
@@ -193,6 +225,7 @@ state, `<id>.done` once finished).
 | `HANDOFF_CONFIG` | `~/.config/handoff/config.json` | Path of the settings file. |
 | `HANDOFF_CODEX_BIN` | `codex` | Path or name of the Codex binary. |
 | `HANDOFF_AGY_BIN` | `agy` | Path or name of the Antigravity binary. |
+| `HANDOFF_GEMINI_BIN` | `gemini` | Path or name of the Gemini CLI binary. |
 | `HANDOFF_MODEL` | *(empty)* | Default model override for both backends. |
 | `HANDOFF_TIMEOUT` | `600` | Default sync timeout (seconds). |
 | `HANDOFF_JOB_TIMEOUT` | `1800` | Default background-job timeout (seconds). |
@@ -216,11 +249,22 @@ All logic lives in `src/handoff/core.py`; the CLI (`cli.py`) is a thin wrapper.
   files), and `--mode plan` is prompt-level guidance rather than a hard write
   block. Attachments are copied into a temporary folder, but Antigravity runs
   are **advisory read-only, not sandboxed**.
+- **Gemini CLI** runs as a plain subprocess: `gemini --skip-trust
+  --approval-mode plan -o json -p <prompt>` in a temporary folder holding copies
+  of the attachments (referenced as `@file`); handoff reads `response` (or
+  `error`) from the JSON it prints.
 - **Async jobs** (`--async`) run on a background thread writing to a log file,
   which the CLI tails until the job is done.
 - **Stall detection:** a backend that prints nothing for `HANDOFF_IDLE_TIMEOUT`
   seconds (default 480) is killed with a stalled error instead of waiting for
   the full job timeout.
+
+## Tests
+
+Standard library only, no network (the backends are fakes):
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## Maintenance
 

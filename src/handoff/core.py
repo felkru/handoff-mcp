@@ -1,6 +1,6 @@
 """Engine for handing a task off to a peer coding-agent CLI.
 
-Two backends, each on its own subscription quota (so running one never eats the
+Three backends, each on its own account (so running one never eats the
 other's limit):
 
 * ``codex``       — OpenAI's ``codex exec`` (ChatGPT login). Strong at code
@@ -9,6 +9,11 @@ other's limit):
 * ``antigravity`` — Google's ``agy`` (Google AI Pro login), the successor to
                     the retired ``gemini`` CLI. Gemini 3 models: multimodal
                     visual feedback and very-long-context review.
+* ``gemini``      — Google's ``gemini`` CLI (Gemini CLI), either with its own
+                    Google sign-in / API key or with Vertex AI in the user's
+                    own Google Cloud project (``"gemini": {"vertex_project":
+                    ...}`` in the settings file). Plain subprocess, JSON output,
+                    read-only through its plan mode.
 
 The ``handoff`` CLI (cli.py) is a thin wrapper over this module. Two execution
 primitives:
@@ -41,11 +46,19 @@ log = logging.getLogger("handoff")
 
 # ── configuration ──────────────────────────────────────────────────────────
 
-BACKENDS = ("codex", "antigravity")
+BACKENDS = ("codex", "antigravity", "gemini")
+
+# Who may receive a request when switching is on and no provider list is set:
+# the original pair. A newer backend joins only when the user lists it.
+DEFAULT_ROTATION_POOL = ("codex", "antigravity")
+
+# The company behind each backend, for the recipient line.
+PROVIDER_COMPANY = {"codex": "OpenAI", "antigravity": "Google", "gemini": "Google"}
 
 # Binaries (override via env for non-standard installs).
 CODEX_BIN = os.environ.get("HANDOFF_CODEX_BIN", "codex")
 AGY_BIN = os.environ.get("HANDOFF_AGY_BIN", "agy")
+GEMINI_BIN = os.environ.get("HANDOFF_GEMINI_BIN", "gemini")
 
 DEFAULT_TIMEOUT = int(os.environ.get("HANDOFF_TIMEOUT", "600"))
 JOB_TIMEOUT = int(os.environ.get("HANDOFF_JOB_TIMEOUT", "1800"))
@@ -93,7 +106,8 @@ _EXHAUSTION_RE = re.compile(
     r"usage limit|quota|rate.?limit|too many requests|\b429\b|out of credits"
     r"|insufficient (?:credits|balance)|plan limit|resource[_ ]exhausted"
     r"|not logged in|unauthorized|\b401\b|authentication (?:failed|required)"
-    r"|please (?:re-?)?log ?in|log in again|session expired",
+    r"|please (?:re-?)?log ?in|log in again|session expired"
+    r"|could not load the default credentials|invalid_grant|reauthenticat",
     re.I,
 )
 
@@ -148,6 +162,15 @@ Supported providers and capabilities:
     permission bypass to run non-interactively, and plan mode is guidance only).
     Avoid passing sensitive project folders with `-C` unless you accept this.
     Good fit for: reviewing PDFs, screenshots, diagrams, and very large files.
+
+- gemini (Google Gemini CLI via `gemini`):
+    Account: its own Google sign-in or API key, or Vertex AI in your own
+    Google Cloud project ("gemini": {{"vertex_project": ...}} in the settings
+    file; billed to that project).
+    Attachments: plain text files, images, and PDFs.
+    Read-only mode: the CLI's plan mode offers only read-only tools (not an
+    operating-system sandbox); `--approve` auto-approves edits.
+    Good fit for: the same reviews as antigravity when `agy` is not signed in.
 
 Routing and privacy policy:
 - By default, handoff sends your request ONLY to the provider you ask for.
@@ -323,14 +346,7 @@ def _run_antigravity(prompt, *, files, model, cwd, timeout, log_path, approve) -
         )
     with tempfile.TemporaryDirectory(prefix="handoff-agy-") as tmp:
         workspace = Path(tmp)
-        refs = []
-        for i, raw in enumerate(files):
-            src = Path(raw).expanduser().resolve()
-            if not src.exists():
-                raise HandoffError(f"Attached file does not exist: {raw}")
-            name = _safe_name(i, src)
-            shutil.copy2(src, workspace / name)  # copy, never touch originals
-            refs.append(f"@{name}")
+        refs = _stage_attachments(files, workspace)
         full_prompt = ("\n".join(refs) + "\n\n" + prompt) if refs else prompt
 
         # agy headless (-p) cannot prompt for tool permissions: without
@@ -360,16 +376,112 @@ def _run_antigravity(prompt, *, files, model, cwd, timeout, log_path, approve) -
         return text
 
 
+# ── gemini backend (Gemini CLI, optionally on Vertex AI) ─────────────────────
+
+def _gemini_env() -> tuple[dict, str]:
+    """Environment for the gemini CLI, and a plain description of its account.
+
+    With ``"gemini": {"vertex_project": ...}`` in the settings file, requests go
+    to Vertex AI in that Google Cloud project (billed there, signed in with
+    ``gcloud auth application-default login``). Otherwise the CLI uses whatever
+    the user set up for it (its own Google sign-in, an API key, or GOOGLE_*
+    variables in the environment).
+    """
+    env = os.environ.copy()
+    cfg, _ = load_config()
+    g = cfg.get("gemini") or {}
+    project = g.get("vertex_project", "")
+    if project:
+        location = g.get("vertex_location") or "global"
+        env["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
+        env["GOOGLE_CLOUD_PROJECT"] = project
+        env["GOOGLE_CLOUD_LOCATION"] = location
+        return env, f"Vertex AI in Google Cloud project {project} ({location}), from the settings file"
+    if env.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in _TRUTHY and env.get("GOOGLE_CLOUD_PROJECT"):
+        return env, f"Vertex AI in Google Cloud project {env['GOOGLE_CLOUD_PROJECT']}, from the environment"
+    if env.get("GEMINI_API_KEY") or env.get("GOOGLE_API_KEY"):
+        return env, "Gemini API key from the environment"
+    return env, "the Gemini CLI's own sign-in"
+
+
+def _stage_attachments(files, workspace: Path) -> list[str]:
+    """Copy attachments into the temporary workspace; return @-references."""
+    refs = []
+    for i, raw in enumerate(files):
+        src = Path(raw).expanduser().resolve()
+        if not src.exists():
+            raise HandoffError(f"Attached file does not exist: {raw}")
+        name = _safe_name(i, src)
+        shutil.copy2(src, workspace / name)  # copy, never touch originals
+        refs.append(f"@{name}")
+    return refs
+
+
+def _parse_gemini_output(raw: str, rc: int, log_path) -> str:
+    """Pull the answer (or the error) out of `gemini -o json` output.
+
+    stderr is merged into the same stream, so warnings may precede the JSON.
+    """
+    start = raw.find("{")
+    data = None
+    if start >= 0:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(raw[start:])
+        except ValueError:
+            data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if err:
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise HandoffError(f"gemini error: {msg}")
+        answer = data.get("response")
+        if isinstance(answer, str) and answer.strip():
+            return answer.strip()
+    tail = _tail_file(log_path, 30) if log_path else raw[-3000:]
+    if rc != 0:
+        raise HandoffError(f"gemini exited {rc}. Last output:\n{tail}")
+    raise HandoffError(f"gemini gave no answer. Last output:\n{tail}")
+
+
+def _run_gemini(prompt, *, files, model, cwd, timeout, log_path, approve) -> str:
+    binary = _which(GEMINI_BIN)
+    if not binary:
+        raise HandoffError(
+            f"gemini CLI not found. Install it with '{_GEMINI_INSTALL_CMD}' "
+            f"(see {_GEMINI_INSTALL_DOCS}), then run 'gemini' once to sign in, "
+            "or set up Vertex AI (see `handoff --status`)."
+        )
+    env, _ = _gemini_env()
+    with tempfile.TemporaryDirectory(prefix="handoff-gemini-") as tmp:
+        refs = _stage_attachments(files, Path(tmp))
+        full_prompt = ("\n".join(refs) + "\n\n" + prompt) if refs else prompt
+        # Plan mode: the Gemini CLI offers only read-only tools (checked: a
+        # request to write a file and run a shell command wrote nothing). It is
+        # the CLI's own policy, not an operating-system sandbox.
+        argv = [binary, "--skip-trust", "--approval-mode", "auto_edit" if approve else "plan",
+                "-o", "json", "-p", full_prompt]
+        if model:
+            argv += ["-m", model]
+        if cwd:
+            argv += ["--include-directories", str(Path(cwd).expanduser().resolve())]
+        out: list[str] = []
+        rc = _stream_subprocess(argv, cwd=tmp, timeout=timeout, log_path=log_path,
+                                stdin_data="", env=env, name="gemini", capture=out)
+        return _parse_gemini_output("".join(out), rc, log_path)
+
+
 # ── process primitives ───────────────────────────────────────────────────────
 
-def _stream_subprocess(argv, *, cwd, timeout, log_path, stdin_data=None) -> int:
+def _stream_subprocess(argv, *, cwd, timeout, log_path, stdin_data=None,
+                       env=None, name="codex", capture=None) -> int:
     """Run a normal subprocess, streaming stdout+stderr into log_path live.
 
     If ``stdin_data`` is given it is written to the child's stdin and closed
     (used to pass codex its prompt without a swallowable positional arg).
+    With ``capture`` (a list), every output line is also appended to it.
     """
     proc = subprocess.Popen(
-        argv, cwd=cwd, env=os.environ.copy(),
+        argv, cwd=cwd, env=env if env is not None else os.environ.copy(),
         stdin=subprocess.PIPE if stdin_data is not None else None,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
@@ -390,20 +502,22 @@ def _stream_subprocess(argv, *, cwd, timeout, log_path, stdin_data=None) -> int:
                 if not line:
                     break  # EOF
                 last_output = time.time()
+                if capture is not None:
+                    capture.append(line)
                 if fh:
-                    fh.write(_codex_event_line(line))
+                    fh.write(_codex_event_line(line) if name == "codex" else line)
                     fh.flush()
             elif proc.poll() is not None:
                 break
             now = time.time()
             if now - start > timeout:
                 proc.kill()
-                raise HandoffError(f"codex timed out after {timeout}s.")
+                raise HandoffError(f"{name} timed out after {timeout}s.")
             if now - last_output > IDLE_TIMEOUT:
                 proc.kill()
                 raise HandoffError(
-                    f"codex stalled: no output for {IDLE_TIMEOUT}s (killed after "
-                    f"{int(now - start)}s). Check network / `codex login status`.")
+                    f"{name} stalled: no output for {IDLE_TIMEOUT}s (killed after "
+                    f"{int(now - start)}s). Check network / `handoff --status`.")
         return proc.wait(timeout=30)
     finally:
         if fh:
@@ -491,7 +605,7 @@ def _tail_file(path, n: int) -> str:
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
 
-_RUNNERS = {"codex": _run_codex, "antigravity": _run_antigravity}
+_RUNNERS = {"codex": _run_codex, "antigravity": _run_antigravity, "gemini": _run_gemini}
 
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -552,6 +666,14 @@ def load_config() -> tuple[dict, str | None]:
             if name not in names:
                 names.append(name)
         out["providers"] = names
+    if "gemini" in data:
+        g = data["gemini"]
+        ok = isinstance(g, dict) and all(
+            isinstance(g.get(k, ""), str) for k in ("vertex_project", "vertex_location"))
+        if not ok:
+            return {}, (f'"gemini" in {path} must look like {{"vertex_project": "my-project", '
+                        '"vertex_location": "global"}; using defaults')
+        out["gemini"] = {k: g[k].strip() for k in ("vertex_project", "vertex_location") if k in g}
     return out, None
 
 
@@ -565,7 +687,7 @@ def rotation_setting(rotate: bool | None = None) -> tuple[bool, str]:
     cfg, _ = load_config()
     if "rotate" in cfg:
         return cfg["rotate"], f"config file {config_path()}"
-    return False, "default (off)"
+    return False, "default"
 
 
 def resolve_rotation(rotate: bool | None = None) -> bool:
@@ -638,6 +760,9 @@ def mode_label(backend: str, approve: bool) -> str:
         return "write-approved (workspace-write sandbox)" if approve else "read-only (sandboxed)"
     if backend == "antigravity":
         return "write-approved (not sandboxed)" if approve else "advisory read-only, not sandboxed"
+    if backend == "gemini":
+        return ("write-approved (edits auto-approved, not sandboxed)" if approve
+                else "read-only (Gemini CLI plan mode, not an OS sandbox)")
     return "write-approved" if approve else "read-only"
 
 
@@ -681,6 +806,8 @@ def _run_backend_with_meta(
                 continue
             if allowlist is not None and b not in allowlist:
                 skipped.append(f"{b} (not in allowed providers)")
+            elif allowlist is None and b not in DEFAULT_ROTATION_POOL:
+                skipped.append(f"{b} (not in allowed providers; list it to allow switching to it)")
             elif not _eligible(b, files):
                 skipped.append(f"{b} (does not support attached file type)")
             else:
@@ -924,6 +1051,9 @@ _AGY_INSTALL_CMD = "brew install --cask antigravity-cli"
 _AGY_INSTALL_DOCS = "https://antigravity.google/docs/getting-started"
 _AGY_SIGNIN_CMD = "agy"
 
+_GEMINI_INSTALL_CMD = "brew install gemini-cli"
+_GEMINI_INSTALL_DOCS = "https://geminicli.com/docs/"
+
 
 def _codex_auth_ok(returncode: int, output: str) -> bool:
     low = output.lower()
@@ -947,7 +1077,7 @@ def rotation_status() -> dict:
     if allow is not None:
         who = allow
     elif on:
-        who = f"any of: {', '.join(BACKENDS)} (no provider list set)"
+        who = f"any of: {', '.join(DEFAULT_ROTATION_POOL)} (no provider list set)"
     else:
         who = "only the provider you name (no provider list set)"
     d: dict = {
@@ -1070,5 +1200,59 @@ def backends_status(*, include_maintainer: bool = False) -> dict:
             "handoff antigravity \"Reply with OK\""
         )
     out["antigravity"] = agy
+    out["gemini"] = _gemini_status()
 
     return out
+
+
+def _gemini_status() -> dict:
+    """Install and sign-in readiness of the Gemini CLI.
+
+    Checks only whether sign-in files exist, never reads them.
+    """
+    path = _which(GEMINI_BIN)
+    env, account = _gemini_env()
+    d: dict = {
+        "installed": bool(path),
+        "path": path,
+        "account": account,
+        "read_only_enforcement": mode_label("gemini", False),
+        "install_command": _GEMINI_INSTALL_CMD,
+        "install_docs": _GEMINI_INSTALL_DOCS,
+        "signin_command": "gemini",
+    }
+    if path:
+        try:
+            v = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15)
+            d["version"] = (v.stdout or v.stderr).strip().splitlines()[0]
+        except Exception:  # noqa: BLE001
+            pass
+    vertex = account.startswith("Vertex AI")
+    if vertex:
+        adc = env.get("GOOGLE_APPLICATION_CREDENTIALS") or str(
+            Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
+        d["authed"] = Path(adc).exists()
+        d["auth_detail"] = ("Google Cloud application default credentials found (checked when a request runs)."
+                            if d["authed"] else "No Google Cloud application default credentials found.")
+    elif account.startswith("Gemini API key"):
+        d["authed"] = True
+        d["auth_detail"] = "API key set in the environment."
+    else:
+        d["authed"] = (Path.home() / ".gemini" / "oauth_creds.json").exists()
+        d["auth_detail"] = ("Local Gemini CLI sign-in file found (checked when a request runs)."
+                            if d["authed"] else "No Gemini CLI sign-in found.")
+    d["ready"] = bool(path) and d["authed"] is True
+    if not path:
+        d["next_action"] = (f"Install the Gemini CLI with '{_GEMINI_INSTALL_CMD}' "
+                            f"(docs: {_GEMINI_INSTALL_DOCS}), then sign in (see below).")
+    elif not d["ready"] and vertex:
+        d["next_action"] = ("Run 'gcloud auth application-default login' in Terminal, then test with: "
+                            'handoff gemini "Reply with OK"')
+    elif not d["ready"]:
+        d["next_action"] = (
+            "Either run 'gemini' once in Terminal and sign in with Google, or use Vertex AI in your own "
+            f'Google Cloud project: add "gemini": {{"vertex_project": "YOUR-PROJECT-ID"}} to {config_path()} '
+            "and run 'gcloud auth application-default login'. Then test with: handoff gemini \"Reply with OK\"")
+    else:
+        d["next_action"] = 'Ready. Test with: handoff gemini "Reply with OK"'
+    return d

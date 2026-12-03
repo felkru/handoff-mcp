@@ -3,6 +3,7 @@
 Examples:
     handoff codex "review this for bugs" -f src/core.py
     handoff antigravity "what's wrong with this UI?" -f screenshot.png
+    handoff gemini "summarize this PDF" -f report.pdf
     handoff codex "refactor to async" -f app.py --approve
     handoff --status
     handoff --guidance
@@ -21,8 +22,9 @@ from handoff import core
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="handoff",
-        description="Hand a task off to a peer coding-agent CLI (codex / "
-        "antigravity). Separate quota pools; independent second opinions.",
+        description="Hand a task to another AI's command-line tool (codex, antigravity "
+        "or gemini) and print its answer, naming the AI that answered. The prompt and attached "
+        "files go to that AI's company. Separate quota pools; independent second opinions.",
     )
     p.add_argument("backend", nargs="?", choices=list(core.BACKENDS),
                    help="Which peer agent to use.")
@@ -34,13 +36,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Codex reasoning effort (low|medium|high|xhigh|max); overrides ~/.codex/config.toml "
                         "(needed when that sets a value the chosen model rejects, e.g. 'none').")
     p.add_argument("-C", "--cwd", default=None,
-                   help="Project directory the agent may inspect. Note: codex enforces "
-                        "read-only sandbox by default; antigravity is advisory read-only, "
-                        "not sandboxed, so avoid passing sensitive folders to antigravity.")
+                   help="Project directory the agent may inspect. Note: codex enforces a "
+                        "read-only sandbox by default; gemini uses the Gemini CLI's read-only plan "
+                        "mode (not an OS sandbox); antigravity is advisory read-only, not sandboxed, "
+                        "so avoid passing sensitive folders to antigravity.")
     p.add_argument("--approve", action="store_true",
                    help="Allow the agent to make edits. Default without --approve: codex "
-                        "uses read-only (sandboxed); antigravity is advisory read-only, "
-                        "not sandboxed (plan mode is guidance only, not a hard write block).")
+                        "uses read-only (sandboxed); gemini uses plan mode (read-only tools only); "
+                        "antigravity is advisory read-only, not sandboxed (plan mode is guidance "
+                        "only, not a hard write block).")
     p.add_argument("--rotate", action=argparse.BooleanOptionalAction, default=None,
                    help="Allow automatic fallback to another provider on quota or sign-in failure. "
                         "Default: off. Also set by HANDOFF_ROTATE=1/0 or \"rotate\" in "
@@ -79,11 +83,13 @@ def _recipient_notice(args) -> str:
     use_rotation, source = core.rotation_setting(args.rotate)
     mode = core.mode_label(args.backend, args.approve)
     if use_rotation:
-        allowed_label = ", ".join(allowlist) if allowlist is not None else ", ".join(core.BACKENDS)
+        allowed_label = ", ".join(allowlist) if allowlist is not None else ", ".join(core.DEFAULT_ROTATION_POOL)
         fallback_desc = f"fallback: on ({source}), allowed providers: {allowed_label}"
     else:
         fallback_desc = f"fallback: off ({source}), only this provider"
-    return f"Recipient: {args.backend} (mode: {mode}; {fallback_desc})"
+    company = core.PROVIDER_COMPANY.get(args.backend, "")
+    who = f"{args.backend} ({company})" if company else args.backend
+    return f"Recipient: {who}; mode: {mode}; {fallback_desc}"
 
 
 def _run_async(args) -> int:

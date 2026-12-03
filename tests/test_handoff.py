@@ -82,7 +82,7 @@ class NoSwitchByDefault(Base):
         self.assertEqual(fakes.calls, ["codex"])
 
     def test_rotation_off_reports_default_source(self):
-        self.assertEqual(core.rotation_setting(None), (False, "default (off)"))
+        self.assertEqual(core.rotation_setting(None), (False, "default"))
 
     def test_task_failure_never_switches_even_with_rotation_on(self):
         self.write_config({"rotate": True, "providers": list(core.BACKENDS)})
@@ -170,7 +170,7 @@ class BrokenConfig(Base):
 
     def test_invalid_json_is_ignored_and_reported(self):
         self.write_config('{"rotate": true,')
-        self.assertEqual(core.rotation_setting(None), (False, "default (off)"))
+        self.assertEqual(core.rotation_setting(None), (False, "default"))
         self.assertIn("not valid JSON", core.load_config()[1])
 
     def test_unknown_provider_is_ignored_and_reported(self):
@@ -204,6 +204,71 @@ class RecipientNamed(Base):
         self.assertIn("config file", r["set_by"])
         self.assertEqual(r["providers"], ["codex", "antigravity"])
         self.assertTrue(r["config_file_exists"])
+
+
+class GeminiBackend(Base):
+    def test_vertex_settings_come_from_the_config_file(self):
+        for k in ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"):
+            os.environ.pop(k, None)
+        self.write_config({"gemini": {"vertex_project": "example-project"}})
+        env, account = core._gemini_env()
+        self.assertEqual(env["GOOGLE_GENAI_USE_VERTEXAI"], "true")
+        self.assertEqual(env["GOOGLE_CLOUD_PROJECT"], "example-project")
+        self.assertEqual(env["GOOGLE_CLOUD_LOCATION"], "global")
+        self.assertIn("example-project", account)
+
+    def test_no_vertex_settings_without_config(self):
+        for k in ("GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            os.environ.pop(k, None)
+        env, account = core._gemini_env()
+        self.assertNotIn("GOOGLE_GENAI_USE_VERTEXAI", env)
+        self.assertEqual(account, "the Gemini CLI's own sign-in")
+
+    def test_bad_gemini_section_is_ignored_and_reported(self):
+        self.write_config({"rotate": True, "gemini": {"vertex_project": 42}})
+        self.assertFalse(core.resolve_rotation(None))
+        self.assertIn('"gemini"', core.load_config()[1])
+
+    def test_answer_is_read_from_json_after_warnings(self):
+        raw = 'Warning: 256-color support not detected.\n{"session_id": "x", "response": "OK", "stats": {}}\n'
+        self.assertEqual(core._parse_gemini_output(raw, 0, None), "OK")
+
+    def test_quota_error_counts_as_exhaustion(self):
+        raw = '{"error": {"type": "Error", "message": "429 RESOURCE_EXHAUSTED: quota exceeded", "code": 1}}'
+        with self.assertRaises(core.HandoffError) as ctx:
+            core._parse_gemini_output(raw, 1, None)
+        self.assertTrue(core._is_exhaustion(str(ctx.exception)))
+
+    def test_setup_error_is_a_plain_failure(self):
+        raw = '{"error": {"message": "When using Vertex AI, you must specify GOOGLE_CLOUD_PROJECT"}}'
+        with self.assertRaises(core.HandoffError) as ctx:
+            core._parse_gemini_output(raw, 0, None)
+        self.assertFalse(core._is_exhaustion(str(ctx.exception)))
+
+    def test_switching_without_a_list_never_reaches_gemini(self):
+        os.environ["HANDOFF_ROTATE"] = "1"
+        fakes = FakeBackends(codex=QUOTA, antigravity=SIGNIN)
+        with self.assertRaises(core.HandoffExhausted) as ctx:
+            self.run_with(fakes)
+        self.assertEqual(fakes.calls, ["codex", "antigravity"])
+        self.assertIn("gemini (not in allowed providers", str(ctx.exception))
+
+    def test_switching_to_gemini_when_listed(self):
+        self.write_config({"rotate": True, "providers": ["codex", "gemini"]})
+        fakes = FakeBackends(codex=QUOTA)
+        out = self.run_with(fakes)
+        self.assertEqual(fakes.calls, ["codex", "gemini"])
+        self.assertTrue(out.startswith("[handoff: provider=gemini, rotated from codex,"))
+
+    def test_status_gives_install_action_when_missing(self):
+        with mock.patch.object(core, "_which", return_value=None):
+            st = core._gemini_status()
+        self.assertFalse(st["ready"])
+        self.assertIn("brew install gemini-cli", st["next_action"])
+
+    def test_read_only_label_is_honest(self):
+        self.assertIn("not an OS sandbox", core.mode_label("gemini", False))
+        self.assertIn("not sandboxed", core.mode_label("gemini", True))
 
 
 if __name__ == "__main__":
