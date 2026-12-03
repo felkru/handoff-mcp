@@ -153,9 +153,11 @@ Routing and privacy policy:
 - By default, handoff sends your request ONLY to the provider you ask for.
   If that provider fails due to quota or sign-in, handoff stops and tells you
   how to fix or retry instead of silently sending your material elsewhere.
-- Only opt in to automatic fallback (`--rotate` or `HANDOFF_ROTATE=1`) with an
-  explicit allowlist (`--allow-provider` or `HANDOFF_ALLOWED_PROVIDERS`) when
-  your data policy permits sending the material to every listed provider.
+- Only opt in to automatic fallback (`--rotate`, `HANDOFF_ROTATE=1`, or
+  "rotate": true in ~/.config/handoff/config.json) with an explicit allowlist
+  (`--allow-provider`, `HANDOFF_ALLOWED_PROVIDERS`, or "providers" in the same
+  file) when your data policy permits sending the material to every listed
+  provider. `handoff --status` shows the effective setting and what set it.
 """
 
 
@@ -492,35 +494,86 @@ def _tail_file(path, n: int) -> str:
 _RUNNERS = {"codex": _run_codex, "antigravity": _run_antigravity}
 
 
-def _env_truthy(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+# ── user settings (~/.config/handoff/config.json) ────────────────────────────
+#
+# Lets a user decide once whether handoff may switch to another provider, so the
+# choice does not depend on which shell an agent happens to run in. Example:
+#   {"rotate": true, "providers": ["codex", "antigravity"]}
+# Precedence for each setting: command-line flag > environment variable >
+# this file > default (no switching, only the provider asked for).
+
+def config_path() -> Path:
+    """Where the user's settings file lives (HANDOFF_CONFIG overrides it)."""
+    explicit = os.environ.get("HANDOFF_CONFIG", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
+    return Path(base) / "handoff" / "config.json"
+
+
+def load_config() -> tuple[dict, str | None]:
+    """Return ``(settings, problem)``.
+
+    A missing file gives ``({}, None)``. A file that can't be read or has a
+    wrong value is ignored as a whole, so a typo can never turn switching on;
+    ``problem`` then says what is wrong, for ``--status`` and a warning.
+    """
+    path = config_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, None
+    except OSError as e:
+        return {}, f"could not read {path}: {e.strerror or e}"
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError as e:
+        return {}, f"{path} is not valid JSON ({e}); using defaults"
+    if not isinstance(data, dict):
+        return {}, f"{path} must hold a JSON object; using defaults"
+    out: dict = {}
+    if "rotate" in data:
+        if not isinstance(data["rotate"], bool):
+            return {}, f'"rotate" in {path} must be true or false; using defaults'
+        out["rotate"] = data["rotate"]
+    if "providers" in data:
+        prov = data["providers"]
+        if not isinstance(prov, list) or not prov or not all(isinstance(x, str) for x in prov):
+            return {}, f'"providers" in {path} must be a list such as ["codex"]; using defaults'
+        names = []
+        for x in prov:
+            name = x.strip().lower()
+            if name not in BACKENDS:
+                return {}, (f'unknown provider "{x}" in {path} (choose from {", ".join(BACKENDS)}); '
+                            "using defaults")
+            if name not in names:
+                names.append(name)
+        out["providers"] = names
+    return out, None
+
+
+def rotation_setting(rotate: bool | None = None) -> tuple[bool, str]:
+    """Whether cross-provider fallback is on, and what decided it."""
+    if rotate is not None:
+        return bool(rotate), ("--rotate flag" if rotate else "--no-rotate flag")
+    env = os.environ.get("HANDOFF_ROTATE", "").strip().lower()
+    if env:
+        return env in _TRUTHY, "HANDOFF_ROTATE environment variable"
+    cfg, _ = load_config()
+    if "rotate" in cfg:
+        return cfg["rotate"], f"config file {config_path()}"
+    return False, "default (off)"
 
 
 def resolve_rotation(rotate: bool | None = None) -> bool:
     """Resolve whether cross-provider fallback is enabled (default: False)."""
-    if rotate is None:
-        return _env_truthy("HANDOFF_ROTATE")
-    return bool(rotate)
+    return rotation_setting(rotate)[0]
 
 
-def parse_allowed_backends(
-    allowed: list[str] | tuple[str, ...] | str | None = None,
-) -> list[str] | None:
-    """Parse and validate an explicit provider allowlist, if configured.
-
-    Reads ``HANDOFF_ALLOWED_PROVIDERS`` (comma-separated) when ``allowed`` is
-    None. Returns None when no allowlist is set.
-    """
-    if allowed is None:
-        env_raw = os.environ.get("HANDOFF_ALLOWED_PROVIDERS", "").strip()
-        if not env_raw:
-            return None
-        raw_items = [env_raw]
-    elif isinstance(allowed, str):
-        raw_items = [allowed]
-    else:
-        raw_items = list(allowed)
-
+def _parse_provider_items(raw_items, where: str) -> list[str]:
     parsed: list[str] = []
     for item in raw_items:
         for part in str(item).split(","):
@@ -529,17 +582,45 @@ def parse_allowed_backends(
                 continue
             if name not in BACKENDS:
                 raise HandoffError(
-                    f"Unknown provider {name!r} in allowed providers. "
+                    f"Unknown provider {name!r} in {where}. "
                     f"Choose from: {', '.join(BACKENDS)}."
                 )
             if name not in parsed:
                 parsed.append(name)
-
     if not parsed:
         raise HandoffError(
-            f"Allowed providers list is empty. Choose from: {', '.join(BACKENDS)}."
+            f"Allowed providers list in {where} is empty. Choose from: {', '.join(BACKENDS)}."
         )
     return parsed
+
+
+def providers_setting(
+    allowed: list[str] | tuple[str, ...] | str | None = None,
+) -> tuple[list[str] | None, str]:
+    """The provider allowlist and what set it; ``(None, ...)`` when none is set."""
+    if allowed is not None:
+        items = [allowed] if isinstance(allowed, str) else list(allowed)
+        return _parse_provider_items(items, "--allow-provider"), "--allow-provider flag"
+    env_raw = os.environ.get("HANDOFF_ALLOWED_PROVIDERS", "").strip()
+    if env_raw:
+        return (_parse_provider_items([env_raw], "HANDOFF_ALLOWED_PROVIDERS"),
+                "HANDOFF_ALLOWED_PROVIDERS environment variable")
+    cfg, _ = load_config()
+    if "providers" in cfg:
+        return list(cfg["providers"]), f"config file {config_path()}"
+    return None, "not set"
+
+
+def parse_allowed_backends(
+    allowed: list[str] | tuple[str, ...] | str | None = None,
+) -> list[str] | None:
+    """Parse and validate the provider allowlist, if one is configured.
+
+    Order: ``allowed`` (the --allow-provider flag), then
+    ``HANDOFF_ALLOWED_PROVIDERS`` (comma-separated), then ``providers`` in the
+    config file. Returns None when none is set.
+    """
+    return providers_setting(allowed)[0]
 
 
 def _check_provider_allowed(backend: str, allowlist: list[str] | None) -> None:
@@ -547,7 +628,7 @@ def _check_provider_allowed(backend: str, allowlist: list[str] | None) -> None:
         raise HandoffError(
             f"Provider '{backend}' is not in the allowed providers list "
             f"({', '.join(allowlist)}). Choose an allowed provider or update "
-            f"--allow-provider / HANDOFF_ALLOWED_PROVIDERS."
+            f"--allow-provider, HANDOFF_ALLOWED_PROVIDERS or \"providers\" in {config_path()}."
         )
 
 
@@ -641,8 +722,9 @@ def _run_backend_with_meta(
             + "\nHow to retry:"
             + "\n  - Check status and sign-in: handoff --status"
             + f"\n  - Retry directly on another provider: {other_cmd}"
-            + f"\n  - Or opt in to automatic fallback: pass --rotate (or set HANDOFF_ROTATE=1)"
-            + f" with --allow-provider {','.join(BACKENDS)} (or HANDOFF_ALLOWED_PROVIDERS)."
+            + "\n  - Or opt in to automatic fallback: pass --rotate (or set HANDOFF_ROTATE=1, or"
+            + f" \"rotate\": true in {config_path()}) with an allowed provider list"
+            + f" (--allow-provider {','.join(BACKENDS)}, HANDOFF_ALLOWED_PROVIDERS or \"providers\")."
         )
 
     skip_note = (
@@ -853,6 +935,39 @@ def _codex_auth_ok(returncode: int, output: str) -> bool:
     )
 
 
+def rotation_status() -> dict:
+    """The effective switching setting, what set it, and how to change it."""
+    cfg_path = config_path()
+    _, problem = load_config()
+    on, on_source = rotation_setting(None)
+    try:
+        allow, allow_source = providers_setting(None)
+    except HandoffError as e:
+        allow, allow_source = None, f"invalid: {e}"
+    if allow is not None:
+        who = allow
+    elif on:
+        who = f"any of: {', '.join(BACKENDS)} (no provider list set)"
+    else:
+        who = "only the provider you name (no provider list set)"
+    d: dict = {
+        "switch_on_quota_or_signin_failure": on,
+        "set_by": on_source,
+        "providers": who,
+        "providers_set_by": allow_source,
+        "config_file": str(cfg_path),
+        "config_file_exists": cfg_path.exists(),
+        "how_to_change": (
+            f'Write {{"rotate": true, "providers": ["codex", "antigravity"]}} to {cfg_path} '
+            'to let handoff switch between those two; "rotate": false (or no file) turns it off. '
+            "HANDOFF_ROTATE=1/0 or --rotate/--no-rotate override the file for one shell or one request."
+        ),
+    }
+    if problem:
+        d["config_problem"] = problem
+    return d
+
+
 def backends_status(*, include_maintainer: bool = False) -> dict:
     """Return install and sign-in status with concrete next actions per tool.
 
@@ -862,24 +977,9 @@ def backends_status(*, include_maintainer: bool = False) -> dict:
     banner = staleness_banner()
     log.debug("handoff guidance status: %s", banner)
 
-    allowlist = None
-    try:
-        allowlist = parse_allowed_backends(None)
-    except HandoffError:
-        allowlist = None
-
     out: dict = {
         "guidance_reviewed": MODEL_INFO_UPDATED,
-        "rotation_default": (
-            "on (HANDOFF_ROTATE is enabled)"
-            if resolve_rotation(None)
-            else "off (opt-in via --rotate or HANDOFF_ROTATE=1)"
-        ),
-        "allowed_providers": (
-            allowlist if allowlist is not None else (
-                "any provider (rotation on, no allowlist set)" if resolve_rotation(None)
-                else "requested provider only (no allowlist set)")
-        ),
+        "rotation": rotation_status(),
     }
     if include_maintainer:
         out["staleness"] = banner

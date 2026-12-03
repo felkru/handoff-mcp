@@ -48,9 +48,10 @@ sign in to the provider(s) you plan to use.
   to a quota limit or expired sign-in, `handoff` stops with a clear message and
   never sends your material to another provider behind your back.
 - **Opt-in fallback and allowlist:** if your data policy allows sending the
-  material to more than one provider, you can opt in with `--rotate` (or
-  `HANDOFF_ROTATE=1`) and restrict which providers may receive requests with
-  `--allow-provider` (or `HANDOFF_ALLOWED_PROVIDERS=codex,antigravity`).
+  material to more than one provider, you can opt in to switching and restrict
+  which providers may receive requests, once in a settings file (below) or per
+  shell or request with `HANDOFF_ROTATE=1` / `--rotate` and
+  `HANDOFF_ALLOWED_PROVIDERS=codex,antigravity` / `--allow-provider`.
 - **Provider and mode in every result:** every result starts with a header
   showing the exact provider actually used and its execution mode, for example:
   `[handoff: provider=codex, mode=read-only (sandboxed)]` or
@@ -60,6 +61,28 @@ sign in to the provider(s) you plan to use.
   `--mode plan`. Testing showed that `--mode plan` does not block file writes.
   Keep Antigravity inputs to approved material and avoid passing sensitive
   folders via `-C`/`cwd` unless you accept that writes are not hard-blocked.
+
+### Settings file: decide once whether handoff may switch
+
+`~/.config/handoff/config.json` (or `$XDG_CONFIG_HOME/handoff/config.json`, or
+the path in `HANDOFF_CONFIG`) keeps the choice, so it doesn't depend on which
+shell your AI runs in:
+
+```json
+{"rotate": true, "providers": ["codex", "antigravity"]}
+```
+
+- `rotate`: `true` lets handoff try the next allowed provider when the one you
+  named is out of quota or signed out; `false` or no file means it stops and
+  tells you. Errors in the task itself never switch.
+- `providers`: the AIs handoff may send to at all. It also limits direct
+  requests: `handoff antigravity ...` fails if `antigravity` isn't listed.
+
+For each setting the command-line flag wins, then the environment variable,
+then this file, then the default (off, no list). A file with a wrong value is
+ignored as a whole (so switching stays off) and `handoff --status` says what is
+wrong. `handoff --status` always shows the effective setting under `rotation`
+and what set it (`set_by`).
 
 ---
 
@@ -165,8 +188,9 @@ state, `<id>.done` once finished).
 
 | Var | Default | Purpose |
 |-----|---------|---------|
-| `HANDOFF_ROTATE` | *(off)* | Set to `1` to opt in to cross-provider fallback on quota/sign-in errors. |
-| `HANDOFF_ALLOWED_PROVIDERS` | *(unset)* | Comma-separated allowlist of providers permitted to receive requests (e.g. `codex` or `codex,antigravity`). |
+| `HANDOFF_ROTATE` | *(unset)* | `1` turns cross-provider fallback on, `0` off, for this shell; overrides the settings file. |
+| `HANDOFF_ALLOWED_PROVIDERS` | *(unset)* | Comma-separated allowlist of providers permitted to receive requests (e.g. `codex` or `codex,antigravity`); overrides the settings file. |
+| `HANDOFF_CONFIG` | `~/.config/handoff/config.json` | Path of the settings file. |
 | `HANDOFF_CODEX_BIN` | `codex` | Path or name of the Codex binary. |
 | `HANDOFF_AGY_BIN` | `agy` | Path or name of the Antigravity binary. |
 | `HANDOFF_MODEL` | *(empty)* | Default model override for both backends. |

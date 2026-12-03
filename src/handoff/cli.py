@@ -42,11 +42,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "uses read-only (sandboxed); antigravity is advisory read-only, "
                         "not sandboxed (plan mode is guidance only, not a hard write block).")
     p.add_argument("--rotate", action=argparse.BooleanOptionalAction, default=None,
-                   help="Allow automatic fallback to another provider on quota or sign-in failure "
-                        "(default: off; also via HANDOFF_ROTATE=1).")
+                   help="Allow automatic fallback to another provider on quota or sign-in failure. "
+                        "Default: off. Also set by HANDOFF_ROTATE=1/0 or \"rotate\" in "
+                        "~/.config/handoff/config.json (the flag wins, then the variable, then the file).")
     p.add_argument("--allow-provider", action="append", default=None, dest="allowed_backends",
                    help="Restrict which providers may receive this request (repeatable or "
-                        "comma-separated, e.g. --allow-provider codex; also via HANDOFF_ALLOWED_PROVIDERS).")
+                        "comma-separated, e.g. --allow-provider codex; also via HANDOFF_ALLOWED_PROVIDERS "
+                        "or \"providers\" in ~/.config/handoff/config.json).")
     p.add_argument("--timeout", type=int, default=core.DEFAULT_TIMEOUT,
                    help="Seconds before abort.")
     p.add_argument("--async", action="store_true", dest="is_async",
@@ -69,15 +71,18 @@ def _apply_effort(args) -> None:
 
 
 def _recipient_notice(args) -> str:
+    _, problem = core.load_config()
+    if problem:
+        print(f"warning: {problem}", file=sys.stderr)
     allowlist = core.parse_allowed_backends(args.allowed_backends)
     core._check_provider_allowed(args.backend, allowlist)
-    use_rotation = core.resolve_rotation(args.rotate)
+    use_rotation, source = core.rotation_setting(args.rotate)
     mode = core.mode_label(args.backend, args.approve)
     if use_rotation:
         allowed_label = ", ".join(allowlist) if allowlist is not None else ", ".join(core.BACKENDS)
-        fallback_desc = f"fallback: on, allowed providers: {allowed_label}"
+        fallback_desc = f"fallback: on ({source}), allowed providers: {allowed_label}"
     else:
-        fallback_desc = "fallback: off, only this provider"
+        fallback_desc = f"fallback: off ({source}), only this provider"
     return f"Recipient: {args.backend} (mode: {mode}; {fallback_desc})"
 
 

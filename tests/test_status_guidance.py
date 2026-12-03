@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import tempfile
 import json
 import os
 import subprocess
@@ -15,6 +16,18 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from handoff import cli, core  # noqa: E402
+
+
+# Never read the real ~/.config/handoff/config.json: these tests assume the defaults.
+_NO_CONFIG = mock.patch.dict(os.environ, {"HANDOFF_CONFIG": str(Path(tempfile.gettempdir()) / f"handoff-test-{os.getpid()}-none.json")})
+
+
+def setUpModule() -> None:
+    _NO_CONFIG.start()
+
+
+def tearDownModule() -> None:
+    _NO_CONFIG.stop()
 
 
 class TestStatusAndGuidance(unittest.TestCase):
