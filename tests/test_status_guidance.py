@@ -11,7 +11,10 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from handoff_mcp import cli, core, server
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from handoff import cli, core  # noqa: E402
 
 
 class TestStatusAndGuidance(unittest.TestCase):
@@ -110,11 +113,6 @@ class TestStatusAndGuidance(unittest.TestCase):
                 self.assertEqual(cli.main(), 0)
             self.assertIn("MAINTAINER ACTION", guide_maint.getvalue())
 
-            # MCP tools match default/opt-in behaviour
-            self.assertNotIn("MAINTAINER ACTION", server.handoff_backends())
-            self.assertIn("MAINTAINER ACTION", server.handoff_backends(include_maintainer=True))
-            self.assertNotIn("MAINTAINER ACTION", server.handoff_guidance())
-            self.assertIn("MAINTAINER ACTION", server.handoff_guidance(include_maintainer=True))
 
     def test_guidance_and_readme_avoid_brittle_comparisons_and_forbidden_punctuation(self) -> None:
         self.assertNotIn("Terminal-Bench", core.ROUTING_GUIDE)

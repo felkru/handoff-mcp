@@ -10,7 +10,21 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from handoff_mcp import cli, core, server
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from handoff import cli, core  # noqa: E402
+
+
+def wait_for_job(job_id: str, timeout: float = 10.0) -> dict:
+    """Poll a background job until it leaves the running state."""
+    import time
+    deadline = time.time() + timeout
+    while True:
+        status = core.get_job(job_id)
+        if status["state"] != "running" or time.time() > deadline:
+            return status
+        time.sleep(0.05)
 
 
 class TestRotationAndAllowlist(unittest.TestCase):
@@ -172,21 +186,6 @@ class TestRotationAndAllowlist(unittest.TestCase):
         self.assertIn("Recipient: codex", stderr.getvalue())
         self.assertNotIn("SENSITIVE_DRAFT_TOKEN_99", stderr.getvalue())
 
-    def test_mcp_tool_backward_compatible_and_supports_new_args(self) -> None:
-        def fake_codex(prompt, **kwargs):
-            return "mcp answer"
-
-        with mock.patch.dict(core._RUNNERS, {"codex": fake_codex}):
-            # Existing call shape without new optional args still works
-            out = server.handoff(prompt="check", backend="codex")
-            self.assertIn("provider=codex", out)
-            self.assertIn("mcp answer", out)
-
-            # New optional allowlist arg rejects unapproved backend cleanly
-            err = server.handoff(prompt="check", backend="antigravity", allowed_backends=["codex"])
-            self.assertIn("[handoff error]", err)
-            self.assertIn("not in the allowed providers list", err)
-
     def test_async_job_records_provider_used(self) -> None:
         def fake_codex(prompt, **kwargs):
             raise core.HandoffError("usage limit reached")
@@ -200,7 +199,7 @@ class TestRotationAndAllowlist(unittest.TestCase):
                 mock.patch.dict(core._RUNNERS, {"codex": fake_codex, "antigravity": fake_agy}),
             ):
                 job_id = core.start_job("codex", "check", rotate=True)
-                status = core.wait_job(job_id, timeout=10)
+                status = wait_for_job(job_id)
 
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["backend"], "codex")

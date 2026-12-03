@@ -1,8 +1,16 @@
-# handoff-mcp
+# handoff
 
-An MCP server and matching CLI (`handoff`) that lets your AI assistant send a
-prompt to another local AI CLI (OpenAI **Codex** or Google **Antigravity**) and
-return the answer inline.
+A command-line tool (`handoff`) that lets your AI assistant send a prompt to
+another local AI CLI (OpenAI **Codex** or Google **Antigravity**) and print the
+answer, with the name of the AI that wrote it.
+
+> **Formerly handoff-mcp.** Until December 2026 this package also shipped an MCP
+> server (`handoff-mcp`). That server is gone; the `handoff` command does the
+> same work. If you registered it with `claude mcp add handoff -- handoff-mcp`,
+> remove it with `claude mcp remove handoff` and let your AI call `handoff` in
+> the shell instead. Reinstalling from this folder with
+> `uv tool uninstall handoff-mcp && uv tool install --force .` replaces the old
+> install. CU mac ships its own copy of `handoff` (see below).
 
 Why you might use it:
 
@@ -12,8 +20,7 @@ Why you might use it:
   Antigravity uses your Google account, separate from your main assistant.
 - **PDF and image review:** Antigravity accepts PDFs, screenshots, and diagrams;
   Codex accepts text files and images.
-- **Background jobs:** start a longer review asynchronously and wait for it to
-  finish without blocking.
+- **Long jobs:** `--async` streams the other AI's progress while it works.
 
 ---
 
@@ -62,7 +69,8 @@ sign in to the provider(s) you plan to use.
 
 You need:
 - macOS Terminal
-- `uv` (Python tool installer): `brew install uv` or see https://docs.astral.sh/uv/getting-started/installation/
+- Python 3.9 or newer (macOS's `/usr/bin/python3` from the Command Line Tools is enough; `handoff` uses only
+  the standard library), or `uv` (`brew install uv`) to install it as a tool
 - Homebrew (`https://brew.sh`) or Node.js (`npm`) to install the provider CLI(s) you want
 
 ### 1. Install only the provider CLI(s) you want to use
@@ -82,16 +90,18 @@ agy                       # run once, sign in with your Google account, then qui
 ```
 Docs: https://antigravity.google/docs/getting-started
 
-### 2. Install `handoff` and `handoff-mcp`
+### 2. Install `handoff`
 
-From a local checkout or downloaded copy of this repository:
+With CU mac: nothing to do. CU mac installs `~/.local/bin/handoff`, a small
+wrapper that runs the copy inside the app with macOS's own Python, and updates
+it with the app. It never replaces a `handoff` you installed yourself.
+
+Without CU mac, from a local checkout of this repository:
 ```bash
 uv tool install --force .
 ```
-(Or replace `.` with the path or Git URL of your `handoff-mcp` folder.)
-
-This installs both the `handoff` CLI and the `handoff-mcp` MCP server onto your
-`PATH`.
+or without installing anything: `python3 -m handoff --status` from the `src`
+folder.
 
 ### 3. Check setup and run a harmless test
 
@@ -106,12 +116,6 @@ provider you configured:
 ```bash
 handoff codex "Reply with OK"
 handoff antigravity "Reply with OK"
-```
-
-### 4. (Optional) Register the MCP server with Claude Code
-
-```bash
-claude mcp add handoff -- handoff-mcp
 ```
 
 ---
@@ -145,65 +149,15 @@ handoff --guidance
 
 ---
 
-## MCP tools
+## Long jobs
 
-| Tool | Purpose |
-|------|---------|
-| `handoff` | Run a backend synchronously and return its answer (with provider and mode header). |
-| `handoff_start` | Start a background job and return a job id immediately. |
-| `handoff_wait` | Block until a job finishes, then return its result. |
-| `handoff_status` | Peek at a job: `state`, `provider_used`, `mode`, `elapsed_s`, `log_tail`, `result`. |
-| `handoff_map` | Fan out multiple independent tasks in parallel under one group handle. |
-| `handoff_group_wait` | Block until every job in a group finishes. |
-| `handoff_group_status` | Peek at the aggregate state of a group. |
-| `handoff_jobs` | List recent jobs. |
-| `handoff_backends` | Install and sign-in readiness with concrete next actions. |
-| `handoff_guidance` | Capability-based provider routing guide. |
+`handoff ... --async` starts the request as a background job inside the same
+`handoff` process and streams its progress to stderr until it is done; the
+answer goes to stdout. For work your own AI should not wait on, run `handoff`
+in the background of your shell and redirect its output to a file.
 
-### `handoff(prompt, backend, files=[], model="", cwd=None, approve=False, timeout=600, rotate=None, allowed_backends=None)`
-
-- `prompt`: self-contained instruction. The peer has none of your conversation's
-  context.
-- `backend`: `"codex"` or `"antigravity"`.
-- `files`: absolute or `~` paths. Codex accepts text and images; Antigravity
-  accepts text, images, and PDFs. Attachments are copied into a temporary
-  workspace before sending.
-- `model`: optional model id override; empty uses the CLI's own default.
-- `cwd`: a project folder the peer may inspect. With `codex` (`approve=False`),
-  Codex enforces a `read-only` sandbox. With `antigravity`, default mode is
-  **advisory read-only, not sandboxed**, so avoid passing sensitive folders to
-  `antigravity` unless you accept that writes are not hard-blocked.
-- `approve`: allow the peer to make edits (`codex`: `workspace-write` sandbox;
-  `antigravity`: `accept-edits`, not sandboxed). Default `False` uses sandboxed
-  `read-only` on `codex`, and **advisory read-only, not sandboxed** on
-  `antigravity`.
-- `timeout`: seconds before abort.
-- `rotate`: optional bool to opt in to automatic cross-provider fallback on
-  quota or sign-in failure (default `None` uses `HANDOFF_ROTATE`, which is off
-  by default).
-- `allowed_backends`: optional list of provider names permitted to receive this
-  request (defaults to `HANDOFF_ALLOWED_PROVIDERS` if set).
-
-### Async pattern: collecting a background job
-
-`handoff_start` returns immediately. Collect the result with `handoff_wait(job)`
-(preferred), peek with `handoff_status(job)`, or wait on the `.done` sentinel
-file from a background shell:
-
-```sh
-until [ -f ~/.cache/handoff-mcp/jobs/<id>.done ]; do sleep 10; done
-```
-
-Each job writes three files into `~/.cache/handoff-mcp/jobs/`:
-
-| File | Written | Contains |
-|------|---------|----------|
-| `<id>.log` | live | streamed peer-agent output |
-| `<id>.json` | on start + on finish | full job state (survives an MCP restart) |
-| `<id>.done` | on finish only | terminal state marker to wait on |
-
-If the server restarted mid-job, `handoff_status` reports `state: "orphaned"`
-instead of staying `running` forever.
+Job logs live in `~/.cache/handoff/jobs/` (`<id>.log` live output, `<id>.json`
+state, `<id>.done` once finished).
 
 ---
 
@@ -219,14 +173,14 @@ instead of staying `running` forever.
 | `HANDOFF_TIMEOUT` | `600` | Default sync timeout (seconds). |
 | `HANDOFF_JOB_TIMEOUT` | `1800` | Default background-job timeout (seconds). |
 | `HANDOFF_IDLE_TIMEOUT` | `480` | Kill a stalled backend that prints nothing for this many seconds. |
-| `HANDOFF_MCP_HOME` | `~/.cache/handoff-mcp` | Where job logs live. |
+| `HANDOFF_HOME` | `~/.cache/handoff` | Where job logs live (`HANDOFF_MCP_HOME` still works). |
 
 ---
 
 ## How it works
 
-All logic lives in `src/handoff_mcp/core.py`; the MCP server (`server.py`) and
-CLI (`cli.py`) are thin wrappers.
+All logic lives in `src/handoff/core.py`; the CLI (`cli.py`) is a thin wrapper.
+`python -m handoff` runs the same CLI.
 
 - **Codex** is headless-native: we run `codex exec --json --skip-git-repo-check
   -s <sandbox> -o <last-message-file>`, stream JSONL events into a per-job log,
@@ -238,9 +192,8 @@ CLI (`cli.py`) are thin wrappers.
   files), and `--mode plan` is prompt-level guidance rather than a hard write
   block. Attachments are copied into a temporary folder, but Antigravity runs
   are **advisory read-only, not sandboxed**.
-- **Async jobs** run on background threads writing to a log file, so
-  `handoff_status` can return live progress and the final result across tool
-  calls.
+- **Async jobs** (`--async`) run on a background thread writing to a log file,
+  which the CLI tails until the job is done.
 - **Stall detection:** a backend that prints nothing for `HANDOFF_IDLE_TIMEOUT`
   seconds (default 480) is killed with a stalled error instead of waiting for
   the full job timeout.

@@ -1,11 +1,10 @@
-"""handoff-mcp: hand tasks off to peer coding-agent CLIs (Codex / Antigravity)."""
+"""handoff: hand a task to another AI's command-line tool (Codex, Antigravity)."""
 
-from handoff_mcp.core import (
+from handoff.core import (
     BACKENDS,
     HandoffError,
     backends_status,
     get_job,
-    list_jobs,
     run_backend,
     start_job,
 )
@@ -14,9 +13,8 @@ __all__ = [
     "run_backend",
     "start_job",
     "get_job",
-    "list_jobs",
     "backends_status",
     "BACKENDS",
     "HandoffError",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -9,7 +9,21 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from handoff_mcp import cli, core
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from handoff import cli, core  # noqa: E402
+
+
+def wait_for_job(job_id: str, timeout: float = 10.0) -> dict:
+    """Poll a background job until it leaves the running state."""
+    import time
+    deadline = time.time() + timeout
+    while True:
+        status = core.get_job(job_id)
+        if status["state"] != "running" or time.time() > deadline:
+            return status
+        time.sleep(0.05)
 
 
 class TestReadOnlyLabels(unittest.TestCase):
@@ -46,7 +60,7 @@ class TestReadOnlyLabels(unittest.TestCase):
                 mock.patch.dict(core._RUNNERS, {"codex": fake_codex, "antigravity": fake_agy}),
             ):
                 job_id = core.start_job("codex", "review", approve=False, rotate=True)
-                status = core.wait_job(job_id, timeout=10)
+                status = wait_for_job(job_id)
 
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["provider_used"], "antigravity")

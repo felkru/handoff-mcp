@@ -1,4 +1,4 @@
-"""`handoff` CLI — same engine as the MCP server, for shell/scripts.
+"""`handoff` CLI: hand a task to another AI's command-line tool.
 
 Examples:
     handoff codex "review this for bugs" -f src/core.py
@@ -15,7 +15,7 @@ import json
 import sys
 import time
 
-from handoff_mcp import core
+from handoff import core
 
 
 def build_parser() -> argparse.ArgumentParser:

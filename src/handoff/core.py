@@ -10,17 +10,16 @@ other's limit):
                     the retired ``gemini`` CLI. Gemini 3 models: multimodal
                     visual feedback and very-long-context review.
 
-Everything the MCP server and the ``handoff`` CLI expose is a thin wrapper over
-this module (DRY). Two execution primitives:
+The ``handoff`` CLI (cli.py) is a thin wrapper over this module. Two execution
+primitives:
 
 * Codex runs as an ordinary subprocess — it is headless-native.
 * ``agy`` gates its stdout on ``isatty()`` (upstream bug #76: empty output in a
   non-TTY). We therefore run it inside a pseudo-terminal and strip the ANSI /
   spinner noise back out.
 
-A small in-process job registry lets callers fire a long handoff and poll it
-(:func:`start_job` / :func:`get_job`) instead of blocking, so the caller can
-receive incremental status while the peer agent works.
+A small in-process job registry (:func:`start_job` / :func:`get_job`) backs
+``handoff --async``: the CLI streams the peer agent's progress while it works.
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-log = logging.getLogger("handoff-mcp")
+log = logging.getLogger("handoff")
 
 # ── configuration ──────────────────────────────────────────────────────────
 
@@ -55,7 +54,9 @@ JOB_TIMEOUT = int(os.environ.get("HANDOFF_JOB_TIMEOUT", "1800"))
 IDLE_TIMEOUT = int(os.environ.get("HANDOFF_IDLE_TIMEOUT", "480"))
 
 # Where job logs live so status survives across tool calls / restarts.
-HOME_DIR = Path(os.environ.get("HANDOFF_MCP_HOME", Path.home() / ".cache" / "handoff-mcp"))
+# HANDOFF_MCP_HOME is still read for setups from the time handoff was an MCP server.
+HOME_DIR = Path(os.environ.get("HANDOFF_HOME") or os.environ.get("HANDOFF_MCP_HOME")
+                or Path.home() / ".cache" / "handoff")
 JOBS_DIR = HOME_DIR / "jobs"
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".tiff"}
@@ -80,9 +81,8 @@ class HandoffExhausted(HandoffError):
     """
 
 
-# Returned verbatim to the model when no backend can be reached. The tool
-# descriptions bind the model to switch to the native Agent tool on sight of it;
-# an MCP server cannot invoke Agent itself, so this string IS the handover.
+# Printed when no backend can be reached, so the calling agent knows to do the
+# work itself (or with its own subagents) instead of retrying handoff.
 FALLBACK_MARKER = "[handoff exhausted → use native Agent]"
 
 # Substrings that mean "this backend won't work for anyone right now" as opposed
@@ -170,7 +170,7 @@ def staleness_banner() -> str:
         return (
             f"MAINTAINER ACTION: routing guidance is {int(age_days)} days old "
             f"(since {MODEL_INFO_UPDATED}). Review ROUTING_GUIDE and "
-            f"MODEL_INFO_UPDATED in handoff_mcp/core.py."
+            f"MODEL_INFO_UPDATED in handoff/core.py."
         )
     return (
         f"Routing guidance reviewed {MODEL_INFO_UPDATED} "
@@ -352,7 +352,7 @@ def _run_antigravity(prompt, *, files, model, cwd, timeout, log_path, approve) -
             # response, so naming them here would make every agy hiccup look
             # like an out-of-quota event and trigger a pointless rotation.
             raise HandoffError(
-                "agy returned no output. Check `handoff_backends` for login and "
+                "agy returned no output. Check `handoff --status` for login and "
                 "subscription state, and see the log tail for what it printed."
             )
         return text
@@ -454,7 +454,7 @@ def _stream_pty(argv, *, cwd, timeout, log_path) -> str:
                 proc.kill()
                 raise HandoffError(
                     f"agy stalled: no output for {IDLE_TIMEOUT}s (killed after "
-                    f"{int(now - start)}s). Check `handoff_backends` / login state.")
+                    f"{int(now - start)}s). Check `handoff --status` / login state.")
             r, _, _ = select.select([master], [], [], 0.5)
             if master in r:
                 try:
@@ -708,8 +708,7 @@ class Job:
     result: str | None = None
     error: str | None = None
     log_path: str = ""
-    group: str | None = None   # set when the job is part of a start_group fan-out
-    label: str = ""            # human tag so a fan-out result set stays readable
+    label: str = ""            # optional human tag for the job
     provider_used: str | None = None  # actual provider that produced the result
     mode: str = ""             # honest execution mode label for the provider used
 
@@ -725,8 +724,7 @@ class Job:
 
 _JOBS: dict[str, Job] = {}
 _LOCK = threading.Lock()
-# Signalled whenever any job reaches a terminal state, so wait_job() can block
-# instead of the caller hot-polling get_job().
+# Signalled whenever any job reaches a terminal state.
 _DONE = threading.Condition(_LOCK)
 
 
@@ -742,7 +740,7 @@ def _persist(job: Job) -> None:
     """Mirror a job's state to disk.
 
     Two artefacts, both load-bearing:
-      * ``<id>.json``  — full state, so status survives an MCP restart.
+      * ``<id>.json``  — full state, readable after the process ends.
       * ``<id>.done``  — empty sentinel written only at a terminal state, so an
         external waiter can block on file existence alone (``until [ -f … ]``).
         Agent harnesses notify on a *finishing* shell command, not on a polling
@@ -781,7 +779,7 @@ def _worker(job: Job, kwargs: dict) -> None:
 
 
 def start_job(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
-              timeout=JOB_TIMEOUT, approve=False, group=None, label="",
+              timeout=JOB_TIMEOUT, approve=False, label="",
               rotate: bool | None = None,
               allowed_backends: list[str] | tuple[str, ...] | str | None = None) -> str:
     if backend not in _RUNNERS:
@@ -796,7 +794,7 @@ def start_job(backend, prompt, *, files=None, model=DEFAULT_MODEL, cwd=None,
     log_path.write_text("", encoding="utf-8")
     job = Job(id=job_id, backend=backend, prompt=prompt[:200],
               started=time.time(), log_path=str(log_path),
-              group=group, label=label, mode=mode_label(backend, approve))
+              label=label, mode=mode_label(backend, approve))
     with _LOCK:
         _JOBS[job_id] = job
     _sentinel_path(job_id).unlink(missing_ok=True)
@@ -819,190 +817,19 @@ def get_job(job_id: str, tail: int = 40) -> dict:
     if job:
         d = job.public(tail=tail)
     else:
-        # Not in memory: the server restarted since the job was started. The
-        # on-disk mirror still has everything except a live worker thread.
+        # Not in memory: another handoff process started it. The on-disk
+        # mirror still has everything except a live worker thread.
         try:
             d = json.loads(_state_path(job_id).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise HandoffError(f"No such job {job_id!r}.") from None
         d["log_tail"] = _tail_file(d.get("log_path", ""), tail)
         if d.get("state") == "running":
-            # A restart orphaned the worker; the job can never complete now.
+            # Its process is gone; the job can never complete now.
             d["state"] = "orphaned"
-            d["error"] = "MCP server restarted while this job was running."
+            d["error"] = "The handoff process that ran this job ended before it finished."
     d["done_sentinel"] = sentinel_for(job_id)
     return d
-
-
-def wait_job(job_id: str, timeout: float = 1800.0, tail: int = 40) -> dict:
-    """Block until `job_id` leaves the running state, then return its status.
-
-    This is the notification path: the tool call itself returns when the job
-    finishes, so the caller does not have to guess a polling cadence.
-    """
-    deadline = time.time() + timeout
-    with _DONE:
-        while True:
-            job = _JOBS.get(job_id)
-            if job is None:
-                break  # fall through to get_job (disk mirror / clear error)
-            if job.state != "running":
-                break
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                d = job.public(tail=tail)
-                d["done_sentinel"] = sentinel_for(job_id)
-                d["wait_timed_out"] = True
-                return d
-            _DONE.wait(min(remaining, 5.0))
-    return get_job(job_id, tail=tail)
-
-
-def list_jobs(limit: int = 10) -> list[dict]:
-    """Recent jobs, merging the in-memory registry with the on-disk mirror.
-
-    Reading only `_JOBS` would make every job vanish from the listing after an
-    MCP restart even though `<id>.json` still holds its result — the same
-    restart-blindness `get_job` already avoids.
-    """
-    rows: dict[str, dict] = {}
-    try:
-        for p in JOBS_DIR.glob("*.json"):
-            try:
-                d = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if d.get("state") == "running" and not _sentinel_path(d["id"]).exists():
-                d["state"] = "orphaned"  # no live worker can own it after a restart
-            rows[d["id"]] = d
-    except OSError:
-        pass
-
-    with _LOCK:
-        for j in _JOBS.values():  # memory wins: it has the live state
-            rows[j.id] = asdict(j)
-
-    ordered = sorted(rows.values(), key=lambda d: d.get("started", 0.0), reverse=True)
-    return [
-        {"id": d["id"], "backend": d.get("backend"),
-         "provider_used": d.get("provider_used"), "state": d.get("state"),
-         "group": d.get("group"),
-         "elapsed_s": round((d.get("finished") or time.time()) - d.get("started", 0.0), 1),
-         "prompt": (d.get("prompt") or "")[:80]}
-        for d in ordered[:limit]
-    ]
-
-
-# ── fan-out: run many handoffs at once, like several native subagents ─────────
-
-def _group_sentinel(group_id: str) -> Path:
-    return JOBS_DIR / f"group-{group_id}.done"
-
-
-def group_sentinel_for(group_id: str) -> str:
-    """Path that appears once EVERY job in the group has reached a terminal state."""
-    return str(_group_sentinel(group_id))
-
-
-def start_group(specs: list[dict], *, backend: str | None = None, cwd=None,
-                approve: bool = False, timeout: int = JOB_TIMEOUT,
-                rotate: bool | None = None,
-                allowed_backends: list[str] | tuple[str, ...] | str | None = None) -> dict:
-    """Fan a list of tasks out concurrently and return one group handle.
-
-    This is the parity feature for spawning several native subagents at once:
-    each spec becomes its own independent job, they all run in parallel, and a
-    single group sentinel lets one shell waiter block on the whole batch instead
-    of one waiter per job.
-
-    Each spec is a dict with `prompt` (required) and optionally `backend`,
-    `files`, `model`, `label`.
-    """
-    if not specs:
-        raise HandoffError("specs must be a non-empty list")
-    allowlist = parse_allowed_backends(allowed_backends)
-    group_id = uuid.uuid4().hex[:8]
-    _group_sentinel(group_id).unlink(missing_ok=True)
-
-    # Validate all specs before starting any background threads.
-    for i, spec in enumerate(specs):
-        prompt = (spec.get("prompt") or "").strip()
-        if not prompt:
-            raise HandoffError(f"specs[{i}] has an empty prompt")
-        b = spec.get("backend") or backend
-        if b not in _RUNNERS:
-            raise HandoffError(
-                f"specs[{i}]: unknown backend {b!r}. Choose one of {BACKENDS}."
-            )
-        _check_provider_allowed(b, allowlist)
-
-    started: list[dict] = []
-    for i, spec in enumerate(specs):
-        prompt = (spec.get("prompt") or "").strip()
-        b = spec.get("backend") or backend
-        job_id = start_job(
-            b, prompt, files=spec.get("files"), model=spec.get("model", DEFAULT_MODEL),
-            cwd=spec.get("cwd", cwd), approve=approve, timeout=timeout,
-            group=group_id, label=spec.get("label") or f"task{i + 1}",
-            rotate=rotate, allowed_backends=allowlist,
-        )
-        started.append({"job_id": job_id, "backend": b,
-                        "label": spec.get("label") or f"task{i + 1}"})
-
-    def _watch() -> None:
-        ids = [s["job_id"] for s in started]
-        while True:
-            with _DONE:
-                pending = [i for i in ids
-                           if (_JOBS.get(i) and _JOBS[i].state == "running")]
-                if not pending:
-                    break
-                _DONE.wait(5.0)
-        try:
-            JOBS_DIR.mkdir(parents=True, exist_ok=True)
-            _group_sentinel(group_id).write_text("done", encoding="utf-8")
-        except OSError:
-            pass
-
-    threading.Thread(target=_watch, daemon=True).start()
-    return {"group_id": group_id, "jobs": started,
-            "group_sentinel": group_sentinel_for(group_id)}
-
-
-def get_group(group_id: str, tail: int = 10) -> dict:
-    """Status of every job in a group, plus an aggregate state."""
-    members = [d for d in (list_jobs(limit=500)) if d.get("group") == group_id]
-    if not members:
-        raise HandoffError(f"No such group {group_id!r}.")
-    detail = []
-    for m in members:
-        try:
-            detail.append(get_job(m["id"], tail=tail))
-        except HandoffError:
-            detail.append(m)
-    running = [d for d in detail if d.get("state") == "running"]
-    return {
-        "group_id": group_id,
-        "aggregate": "running" if running else "finished",
-        "n_total": len(detail),
-        "n_running": len(running),
-        "group_sentinel": group_sentinel_for(group_id),
-        "jobs": detail,
-    }
-
-
-def wait_group(group_id: str, timeout: float = 1800.0, tail: int = 10) -> dict:
-    """Block until every job in the group is terminal, then return all results."""
-    deadline = time.time() + timeout
-    while True:
-        g = get_group(group_id, tail=tail)
-        if g["aggregate"] == "finished":
-            return g
-        if time.time() >= deadline:
-            g["wait_timed_out"] = True
-            return g
-        with _DONE:
-            _DONE.wait(min(5.0, max(0.1, deadline - time.time())))
 
 
 # ── auth / readiness ─────────────────────────────────────────────────────────

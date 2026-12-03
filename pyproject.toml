@@ -1,30 +1,27 @@
 [project]
-name = "handoff-mcp"
-version = "0.1.0"
-description = "MCP server + CLI that lets Claude hand tasks off to peer coding-agent CLIs (OpenAI Codex, Google Antigravity/Gemini 3) — separate quota pools, second opinions, visual feedback, async status."
+name = "handoff"
+version = "0.2.0"
+description = "Command-line tool that hands a task to another AI's command-line tool (OpenAI Codex, Google Antigravity) and prints its answer, naming the AI that answered."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.11"
+requires-python = ">=3.9"
 authors = [{ name = "Felix Krueckel" }]
-keywords = ["mcp", "codex", "antigravity", "gemini", "handoff", "code-review", "multimodal", "agents"]
+keywords = ["cli", "codex", "antigravity", "gemini", "handoff", "code-review", "agents"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS :: MacOS X",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3",
 ]
 
-dependencies = [
-    "mcp>=1.27.0",
-]
+# Standard library only: CU mac runs it with macOS's own /usr/bin/python3.
+dependencies = []
 
 [project.scripts]
-handoff-mcp = "handoff_mcp.server:main"
-handoff = "handoff_mcp.cli:main"
+handoff = "handoff.cli:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/handoff_mcp"]
+packages = ["src/handoff"]
